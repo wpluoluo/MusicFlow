@@ -31,6 +31,14 @@ class PlayerController extends ChangeNotifier {
     }
     // Advance when a track finishes. Without this the player simply stopped at
     // the end of every song, which made the queue and loop modes meaningless.
+    _player.playerStateStream.listen((state) {
+      // playing flips without any call from us (focus loss, headset button, track
+      // end), so the UI has to follow the player rather than our own calls.
+      if (state.playing != _lastPlaying) {
+        _lastPlaying = state.playing;
+        notifyListeners();
+      }
+    });
     _player.processingStateStream.listen((state) {
       if (state != ProcessingState.completed) return;
       if (_advancing) return;
@@ -123,6 +131,7 @@ class PlayerController extends ChangeNotifier {
   int _index = -1;
   Resolved? _current;
   bool _loading = false;
+  bool _lastPlaying = false;
   String? _error;
   PlayMode _mode = PlayMode.sequential;
 
@@ -189,12 +198,12 @@ class PlayerController extends ChangeNotifier {
   Future<void> toggle() async {
     if (_player.playing) {
       await _player.pause();
+    } else if (_current == null) {
+      await _loadCurrent(autoPlay: true);
     } else {
-      if (_current == null) {
-        await _loadCurrent(autoPlay: true);
-      } else {
-        await _player.play();
-      }
+      // Deliberately not awaited: this future resolves when playback finishes, so
+      // awaiting it would hold the rebuild until the track ended.
+      unawaited(_player.play());
     }
     notifyListeners();
   }

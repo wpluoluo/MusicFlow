@@ -91,7 +91,16 @@ class _MobileShellState extends State<MobileShell> {
               bottom: 0,
               child: SafeArea(
                 top: false,
-                child: MobilePlayerBar(compact: landscape),
+                // Capped and centred in landscape: a bar spanning 800px reads as
+                // a band across the screen, not as something floating over it.
+                child: Center(
+                  child: ConstrainedBox(
+                    constraints: BoxConstraints(
+                      maxWidth: landscape ? 560 : double.infinity,
+                    ),
+                    child: MobilePlayerBar(compact: landscape),
+                  ),
+                ),
               ),
             ),
         ],
@@ -107,7 +116,7 @@ class _MobileShellState extends State<MobileShell> {
   /// obvious at a glance.
   Widget _landscapeRail(ColorScheme scheme) {
     return Container(
-      width: 96,
+      width: 118,
       padding: const EdgeInsets.fromLTRB(8, 8, 8, 8),
       child: Column(
         children: [
@@ -148,7 +157,7 @@ class _RailCard extends StatelessWidget {
       child: AnimatedContainer(
         duration: const Duration(milliseconds: 160),
         curve: Curves.easeOut,
-        height: 66,
+        height: 78,
         decoration: BoxDecoration(
           borderRadius: BorderRadius.circular(14),
           gradient: selected
@@ -168,14 +177,14 @@ class _RailCard extends StatelessWidget {
           mainAxisAlignment: MainAxisAlignment.center,
           children: [
             Icon(icon,
-                size: 21,
+                size: 26,
                 color: selected
                     ? Colors.white
                     : scheme.onSurface.withValues(alpha: 0.62)),
-            const SizedBox(height: 5),
+            const SizedBox(height: 6),
             Text(label,
                 style: TextStyle(
-                    fontSize: 10.5,
+                    fontSize: 13,
                     fontWeight: FontWeight.w600,
                     color: selected
                         ? Colors.white

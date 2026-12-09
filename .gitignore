@@ -1,0 +1,47 @@
+# 构建产物
+build/
+app/build/
+dist/
+launcher/payload.zip
+
+# Flutter / Dart
+app/.dart_tool/
+app/.flutter-plugins
+app/.flutter-plugins-dependencies
+app/.packages
+app/.flutter
+app/.flutter_tool_state
+
+# 安卓端引擎是构建产物，不进仓库（生成方式见 docs/RELEASE.md）
+app/android/app/src/main/jniLibs/
+
+# Android
+app/android/.gradle/
+app/android/.kotlin/
+app/android/local.properties
+app/android/app/debug/
+app/android/app/profile/
+app/android/app/release/
+app/android/key.properties
+*.jks
+*.keystore
+
+# Windows
+app/windows/flutter/ephemeral/
+
+# 运行时数据：歌单、下载、备份，绝对不能进仓库
+musicflow-data/
+library.json
+**/musicflow-data/
+
+# 日志与临时文件
+*.log
+_cache/
+_*.png
+
+# 编辑器与系统
+.idea/
+.vscode/
+*.iml
+Thumbs.db
+.DS_Store

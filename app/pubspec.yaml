@@ -1,0 +1,51 @@
+name: musicflow_app
+description: "MusicFlow"
+publish_to: 'none'
+version: 1.0.0+1
+
+environment:
+  sdk: ^3.9.0
+
+dependencies:
+  flutter:
+    sdk: flutter
+  cupertino_icons: ^1.0.8
+  http: ^1.2.2
+  just_audio: ^0.9.42
+  just_audio_media_kit: ^2.1.0
+  media_kit: ^1.2.0
+  media_kit_libs_windows_audio: ^1.0.7
+  audio_service: ^0.18.15
+  wakelock_plus: ^1.2.10
+  audio_session: ^0.1.21
+  provider: ^6.1.2
+  shared_preferences: ^2.3.2
+  cached_network_image: ^3.4.1
+  palette_generator: ^0.3.3+4
+  window_manager: ^0.4.3
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  integration_test:
+    sdk: flutter
+  flutter_lints: ^5.0.0
+
+flutter:
+  uses-material-design: true
+
+  assets:
+    - assets/logo.png
+
+  fonts:
+    # Noto Sans SC — SIL Open Font License 1.1, free for commercial use.
+    # Bundled rather than relying on system fonts so Chinese text renders
+    # consistently on every machine.
+    - family: NotoSansSC
+      fonts:
+        - asset: assets/fonts/NotoSansSC-Regular.otf
+          weight: 400
+        - asset: assets/fonts/NotoSansSC-Medium.otf
+          weight: 500
+        - asset: assets/fonts/NotoSansSC-Bold.otf
+          weight: 700

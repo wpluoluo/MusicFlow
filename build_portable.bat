@@ -1,0 +1,50 @@
+@echo off
+setlocal
+REM Release build + portable package.
+REM Portable means: a single folder the user can copy anywhere, no installer,
+REM no registry, no admin rights. All state lives beside the executable.
+
+call "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat" >nul 2>&1
+
+set FLUTTER=F:\Tools\flutter\bin\flutter.bat
+set GO=F:\Tools\go1.26.5\go\bin\go.exe
+
+echo === engine (windows) ===
+pushd F:\MusicFlow\engine
+"%GO%" build -trimpath -ldflags "-s -w -H=windowsgui" -o F:\MusicFlow\build\musicflow-engine.exe ./cmd/server
+if errorlevel 1 (echo engine build failed & popd & exit /b 1)
+popd
+
+echo === flutter release ===
+cd /d F:\MusicFlow\app
+"%FLUTTER%" build windows --release
+if errorlevel 1 (echo flutter build failed & exit /b 1)
+
+echo === packaging portable folder ===
+REM Single-config Ninja installs into runner/ itself; runner\Release never exists.
+set SRC=F:\MusicFlow\app\build\windows\x64\runner
+set OUT=F:\MusicFlow\build\portable\MusicFlow
+if exist "%OUT%" rmdir /s /q "%OUT%"
+mkdir "%OUT%"
+
+REM Everything the app needs at runtime, nothing it does not.
+copy /y "%SRC%\musicflow_app.exe" "%OUT%\MusicFlow.exe" >nul
+copy /y "F:\MusicFlow\build\musicflow-engine.exe" "%OUT%\musicflow-engine.exe" >nul
+xcopy /e /i /q /y "%SRC%\data" "%OUT%\data" >nul
+if exist "%SRC%\*.dll" copy /y "%SRC%\*.dll" "%OUT%\" >nul
+
+REM A short readme so the folder is self-explanatory.
+> "%OUT%\使用说明.txt" echo MusicFlow 便携版
+>> "%OUT%\使用说明.txt" echo.
+>> "%OUT%\使用说明.txt" echo 双击 MusicFlow.exe 运行，无需安装。
+>> "%OUT%\使用说明.txt" echo 整个文件夹可以复制到任意位置或 U 盘。
+>> "%OUT%\使用说明.txt" echo.
+>> "%OUT%\使用说明.txt" echo 数据位置：
+>> "%OUT%\使用说明.txt" echo   musicflow-data\library.json   歌单、喜欢、收听记录
+>> "%OUT%\使用说明.txt" echo   musicflow-data\downloads       下载的歌曲
+>> "%OUT%\使用说明.txt" echo   musicflow-data\backups         备份文件
+
+echo === done ===
+echo Portable folder: %OUT%
+dir /b "%OUT%"
+endlocal

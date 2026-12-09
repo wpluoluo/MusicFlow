@@ -5,6 +5,7 @@ import 'package:provider/provider.dart';
 import 'package:wakelock_plus/wakelock_plus.dart';
 
 import '../../core/library_store.dart';
+import '../../core/play_mode.dart';
 import '../../core/lyrics.dart';
 import '../../core/models.dart';
 import '../../core/player_controller.dart';
@@ -179,31 +180,50 @@ class _CarModeScreenState extends State<CarModeScreen>
                 builder: (context, level, _) => AnimatedBuilder(
                   animation: _idle,
                   builder: (context, _) {
+                    // Real level where the platform meters audio; otherwise a
+                    // slow breath. Either way the movement is large enough to see
+                    // without staring.
                     final v = level > 0.01
                         ? level.clamp(0.0, 1.0)
-                        : 0.06 + _idle.value * 0.05;
-                    return Container(
-                      width: size * (0.94 + v * 0.20),
-                      height: size * (0.94 + v * 0.20),
-                      decoration: BoxDecoration(
-                        shape: BoxShape.circle,
-                        gradient: RadialGradient(colors: [
-                          Colors.white.withValues(alpha: 0.10 + v * 0.22),
-                          Colors.white.withValues(alpha: 0),
-                        ]),
-                      ),
+                        : 0.30 + _idle.value * 0.28;
+                    return Stack(
+                      alignment: Alignment.center,
+                      children: [
+                        for (final f in [1.24, 1.14, 1.05])
+                          Container(
+                            width: size * (f + v * 0.18),
+                            height: size * (f + v * 0.18),
+                            decoration: BoxDecoration(
+                              shape: BoxShape.circle,
+                              border: Border.all(
+                                color: Colors.white
+                                    .withValues(alpha: 0.05 + v * 0.16),
+                                width: 2,
+                              ),
+                            ),
+                          ),
+                      ],
                     );
                   },
                 ),
               ),
-              Artwork(
-                url: song.cover,
-                size: size,
-                radius: 16,
-                seed: song.name,
-                artist: song.artist,
-                source: song.sources.isNotEmpty ? song.sources.first : '',
-                playing: p.playing,
+              ValueListenableBuilder<double>(
+                valueListenable: p.energy,
+                builder: (context, level, child) {
+                  final v = level > 0.01
+                      ? level.clamp(0.0, 1.0)
+                      : 0.30 + _idle.value * 0.28;
+                  return Transform.scale(scale: 1 + v * 0.05, child: child);
+                },
+                child: Artwork(
+                  url: song.cover,
+                  size: size,
+                  radius: 16,
+                  seed: song.name,
+                  artist: song.artist,
+                  source: song.sources.isNotEmpty ? song.sources.first : '',
+                  playing: p.playing,
+                ),
               ),
             ],
           ),
@@ -219,13 +239,13 @@ class _CarModeScreenState extends State<CarModeScreen>
   Widget _bars(PlayerController p, double width) {
     return SizedBox(
       width: width,
-      height: 24,
+      height: 42,
       child: AnimatedBuilder(
         animation: _idle,
         builder: (context, _) {
           final history = p.meter?.history;
           final hasReal = history != null && history.any((e) => e > 0.01);
-          const n = 20;
+          const n = 16;
           return Row(
             mainAxisAlignment: MainAxisAlignment.spaceBetween,
             crossAxisAlignment: CrossAxisAlignment.end,
@@ -240,11 +260,11 @@ class _CarModeScreenState extends State<CarModeScreen>
               }
               final h = raw.clamp(0.0, 1.0);
               return Container(
-                width: 3,
-                height: 5 + h * 18,
+                width: 5,
+                height: 6 + h * 34,
                 decoration: BoxDecoration(
-                  color: Colors.white.withValues(alpha: 0.26 + h * 0.5),
-                  borderRadius: BorderRadius.circular(2),
+                  color: Colors.white.withValues(alpha: 0.35 + h * 0.6),
+                  borderRadius: BorderRadius.circular(3),
                 ),
               );
             }),
@@ -282,7 +302,7 @@ class _CarModeScreenState extends State<CarModeScreen>
             decoration: TextDecoration.none,
           ),
         ),
-        if (_showLyrics && _lyrics.isNotEmpty) ...[
+        if (_showLyrics) ...[
           const SizedBox(height: 8),
           _lyricLines(p, wide),
         ],
@@ -303,6 +323,14 @@ class _CarModeScreenState extends State<CarModeScreen>
       stream: p.positionStream,
       builder: (context, snap) {
         final pos = snap.data ?? Duration.zero;
+        if (_lyrics.isEmpty) {
+          // Placeholder rather than an empty gap: a blank band looks like a bug.
+          return const Text(
+            '暂无歌词',
+            style: TextStyle(
+                fontSize: 16, color: _dim, decoration: TextDecoration.none),
+          );
+        }
         final i = activeLyricIndex(_lyrics, pos);
         final current = i >= 0 ? _lyrics[i].text : '';
         final next = i + 1 < _lyrics.length ? _lyrics[i + 1].text : '';
@@ -314,7 +342,7 @@ class _CarModeScreenState extends State<CarModeScreen>
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
               style: TextStyle(
-                fontSize: wide ? 21 : 18,
+                fontSize: wide ? 24 : 21,
                 height: 1.25,
                 fontWeight: FontWeight.w600,
                 color: Colors.white,
@@ -328,7 +356,7 @@ class _CarModeScreenState extends State<CarModeScreen>
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
                 style: const TextStyle(
-                  fontSize: 15,
+                  fontSize: 17,
                   color: _dim,
                   decoration: TextDecoration.none,
                 ),
@@ -340,7 +368,8 @@ class _CarModeScreenState extends State<CarModeScreen>
     );
   }
 
-  /// One oversized button for switching source, plus the lyric toggle.
+  /// Bottom action row: switch source, change play mode, toggle lyrics. Three
+  /// targets, each at least 52dp tall, all single taps.
   Widget _sourceRow(PlayerController p) {
     return Row(
       children: [
@@ -351,6 +380,8 @@ class _CarModeScreenState extends State<CarModeScreen>
             onTap: _busy ? null : () => _openPicker(p),
           ),
         ),
+        const SizedBox(width: 8),
+        _ModeButton(mode: p.mode, onTap: p.cycleMode),
         const SizedBox(width: 8),
         _RoundButton(
           icon: _showLyrics ? Icons.lyrics_rounded : Icons.lyrics_outlined,
@@ -655,6 +686,53 @@ class _RoundButton extends StatelessWidget {
             color: filled ? Colors.white.withValues(alpha: 0.10) : null,
           ),
           child: Icon(icon, size: iconSize, color: Colors.white),
+        ),
+      ),
+    );
+  }
+}
+
+/// Play mode as a labelled control, not a bare glyph: "随机" has to be readable
+/// without decoding an icon from the driver's seat.
+class _ModeButton extends StatelessWidget {
+  const _ModeButton({required this.mode, required this.onTap});
+
+  final PlayMode mode;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final (icon, label) = switch (mode) {
+      PlayMode.sequential => (Icons.playlist_play_rounded, '顺序'),
+      PlayMode.listLoop => (Icons.repeat_rounded, '循环'),
+      PlayMode.singleLoop => (Icons.repeat_one_rounded, '单曲'),
+      PlayMode.shuffle => (Icons.shuffle_rounded, '随机'),
+    };
+    return Semantics(
+      button: true,
+      label: '播放模式：' + label,
+      child: GestureDetector(
+        onTap: onTap,
+        child: Container(
+          height: 52,
+          padding: const EdgeInsets.symmetric(horizontal: 12),
+          decoration: BoxDecoration(
+            color: Colors.white.withValues(alpha: 0.10),
+            borderRadius: BorderRadius.circular(13),
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(icon, size: 20, color: Colors.white),
+              const SizedBox(width: 5),
+              Text(label,
+                  style: const TextStyle(
+                      fontSize: 14,
+                      fontWeight: FontWeight.w600,
+                      color: Colors.white,
+                      decoration: TextDecoration.none)),
+            ],
+          ),
         ),
       ),
     );

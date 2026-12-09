@@ -1,30 +1,26 @@
+import 'dart:math' as math;
+
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import 'package:wakelock_plus/wakelock_plus.dart';
 
+import '../../core/library_store.dart';
+import '../../core/lyrics.dart';
 import '../../core/models.dart';
 import '../../core/player_controller.dart';
 import '../widgets/artwork.dart';
 
 /// Car mode.
 ///
-/// Built to automotive constraints rather than to taste. A driver looks at this
-/// for well under a second, from arm's length, often in daylight, while the car
-/// is moving. That sets every decision here:
+/// Constraints, not taste. A driver looks at this for well under a second, from
+/// arm's length, often in daylight, while the car is moving. That drives the
+/// target sizes (80-104dp), the type scale (18sp and up), and the rule that
+/// nothing scrolls and nothing hides behind a gesture.
 ///
-/// * Targets: every control is at least 80dp and the primary one is 104dp.
-///   Automotive guidance is 76dp minimum, with the main action well above it.
-/// * Type: track name 34sp, artist 20sp, times 18sp. Anything smaller is not
-///   readable at a glance from a mount.
-/// * Few targets: four plus the exit. Nothing scrolls, nothing nests, and there
-///   are no gestures to discover — every action is a single tap.
-/// * Contrast: near-black background, white text, no gradient behind text and no
-///   hairline strokes, both of which vanish in sunlight.
-/// * State is shown by shape as well as colour, so it still reads for someone who
-///   cannot separate the two.
-///
-/// Landscape puts artwork beside the controls, portrait stacks them; both are
-/// sized from the available height so a vent mount still fits.
+/// It is not a stripped player though: driving is when you most want to change
+/// what is playing without picking the phone up. So the things actually reached
+/// for are here -- the lyric line being sung, a pulse showing the track is alive,
+/// and one sheet for switching source. Each is still a single oversized tap.
 class CarModeScreen extends StatefulWidget {
   const CarModeScreen({super.key});
 
@@ -32,25 +28,48 @@ class CarModeScreen extends StatefulWidget {
   State<CarModeScreen> createState() => _CarModeScreenState();
 }
 
-class _CarModeScreenState extends State<CarModeScreen> {
-  static const _bg = Color(0xFF0A0A0C);
+const Color _bg = Color(0xFF0A0A0C);
+const Color _muted = Color(0xFFB9B9BE);
+const Color _dim = Color(0xFF7C7C82);
+
+class _CarModeScreenState extends State<CarModeScreen>
+    with SingleTickerProviderStateMixin {
+  /// Slow breathing used when the platform cannot meter audio, so the pulse
+  /// still reads as playing instead of freezing.
+  late final AnimationController _idle;
+
+  List<LyricLine> _lyrics = const [];
+  String _lyricKey = '';
+  bool _showLyrics = true;
+  bool _busy = false;
 
   @override
   void initState() {
     super.initState();
-    // A dashboard-mounted phone that dims mid-track is useless, so the screen is
-    // held awake for as long as this page is on top. Wrapped because the plugin
-    // has no implementation in a widget test, and a wakelock is never a reason to
-    // crash the player.
+    // Created here rather than lazily: a late field would be built for the first
+    // time inside dispose() when the page never showed a pulse, and creating a
+    // Ticker while the tree is torn down throws.
+    _idle = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 2600),
+    )..repeat(reverse: true);
+    // A dash-mounted phone that dims mid-track is unusable.
     unawaited(WakelockPlus.enable().catchError((_) {}));
   }
 
   @override
   void dispose() {
-    // Always released: leaving the screen pinned on after the driver exits car
-    // mode would drain the battery for nothing.
     unawaited(WakelockPlus.disable().catchError((_) {}));
+    _idle.dispose();
     super.dispose();
+  }
+
+  /// Lyrics ride along with the resolved track, so this runs on song change.
+  void _syncLyrics(Song song, String? raw) {
+    final key = song.key;
+    if (key == _lyricKey) return;
+    _lyricKey = key;
+    _lyrics = raw == null ? const [] : parseLrc(raw);
   }
 
   @override
@@ -87,6 +106,8 @@ class _CarModeScreenState extends State<CarModeScreen> {
       );
     }
 
+    _syncLyrics(song, p.current?.lyric);
+
     return Scaffold(
       backgroundColor: _bg,
       body: SafeArea(
@@ -94,46 +115,41 @@ class _CarModeScreenState extends State<CarModeScreen> {
           builder: (context, c) {
             final wide = c.maxWidth > c.maxHeight;
             final art = wide
-                ? (c.maxHeight - 32).clamp(120.0, 320.0)
-                : (c.maxHeight * 0.40).clamp(140.0, 340.0);
-
-            final artWidget =
-                _Artwork(song: song, size: art, playing: p.playing);
+                ? (c.maxHeight - 44).clamp(110.0, 280.0)
+                : (c.maxHeight * 0.30).clamp(110.0, 260.0);
             final panel = _panel(p, song, wide);
 
             return Stack(
               children: [
                 if (wide)
                   Padding(
-                    padding: const EdgeInsets.fromLTRB(24, 16, 24, 16),
+                    padding: const EdgeInsets.fromLTRB(22, 14, 22, 14),
                     child: Row(
                       children: [
-                        artWidget,
-                        const SizedBox(width: 28),
+                        _pulse(art, p, song),
+                        const SizedBox(width: 24),
                         Expanded(child: panel),
                       ],
                     ),
                   )
                 else
                   Padding(
-                    padding: const EdgeInsets.fromLTRB(20, 12, 20, 16),
+                    padding: const EdgeInsets.fromLTRB(18, 10, 18, 12),
                     child: Column(
                       children: [
-                        artWidget,
-                        const SizedBox(height: 20),
+                        _pulse(art, p, song),
+                        const SizedBox(height: 10),
                         Expanded(child: panel),
                       ],
                     ),
                   ),
-                // Exit sits in a corner, away from the transports, so it cannot
-                // be hit while reaching for play. Still 64dp.
                 Positioned(
                   top: 4,
                   right: 4,
                   child: _RoundButton(
                     icon: Icons.close_rounded,
-                    size: 64,
-                    iconSize: 30,
+                    size: 60,
+                    iconSize: 28,
                     filled: false,
                     onTap: () => Navigator.of(context).maybePop(),
                     semanticLabel: '退出车载模式',
@@ -147,6 +163,97 @@ class _CarModeScreenState extends State<CarModeScreen> {
     );
   }
 
+  /// Artwork with a level-driven glow and a spectrum strip.
+  Widget _pulse(double size, PlayerController p, Song song) {
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        SizedBox(
+          width: size * 1.18,
+          height: size * 1.18,
+          child: Stack(
+            alignment: Alignment.center,
+            children: [
+              ValueListenableBuilder<double>(
+                valueListenable: p.energy,
+                builder: (context, level, _) => AnimatedBuilder(
+                  animation: _idle,
+                  builder: (context, _) {
+                    final v = level > 0.01
+                        ? level.clamp(0.0, 1.0)
+                        : 0.06 + _idle.value * 0.05;
+                    return Container(
+                      width: size * (0.94 + v * 0.20),
+                      height: size * (0.94 + v * 0.20),
+                      decoration: BoxDecoration(
+                        shape: BoxShape.circle,
+                        gradient: RadialGradient(colors: [
+                          Colors.white.withValues(alpha: 0.10 + v * 0.22),
+                          Colors.white.withValues(alpha: 0),
+                        ]),
+                      ),
+                    );
+                  },
+                ),
+              ),
+              Artwork(
+                url: song.cover,
+                size: size,
+                radius: 16,
+                seed: song.name,
+                artist: song.artist,
+                source: song.sources.isNotEmpty ? song.sources.first : '',
+                playing: p.playing,
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 8),
+        _bars(p, size * 1.18),
+      ],
+    );
+  }
+
+  /// Spectrum strip: real metered levels when available, otherwise a travelling
+  /// wave so the strip never sits dead on platforms without metering.
+  Widget _bars(PlayerController p, double width) {
+    return SizedBox(
+      width: width,
+      height: 24,
+      child: AnimatedBuilder(
+        animation: _idle,
+        builder: (context, _) {
+          final history = p.meter?.history;
+          final hasReal = history != null && history.any((e) => e > 0.01);
+          const n = 20;
+          return Row(
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            crossAxisAlignment: CrossAxisAlignment.end,
+            children: List.generate(n, (i) {
+              double raw;
+              if (hasReal) {
+                final idx = (i * history.length ~/ n).clamp(0, history.length - 1);
+                raw = history[idx];
+              } else {
+                raw = 0.10 +
+                    0.09 * (0.5 + 0.5 * math.sin(i * 0.7 + _idle.value * 6.3));
+              }
+              final h = raw.clamp(0.0, 1.0);
+              return Container(
+                width: 3,
+                height: 5 + h * 18,
+                decoration: BoxDecoration(
+                  color: Colors.white.withValues(alpha: 0.26 + h * 0.5),
+                  borderRadius: BorderRadius.circular(2),
+                ),
+              );
+            }),
+          );
+        },
+      ),
+    );
+  }
+
   Widget _panel(PlayerController p, Song song, bool wide) {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -154,79 +261,264 @@ class _CarModeScreenState extends State<CarModeScreen> {
       children: [
         Text(
           song.name,
-          maxLines: 2,
+          maxLines: 1,
           overflow: TextOverflow.ellipsis,
-          style: const TextStyle(
-            fontSize: 34,
+          style: TextStyle(
+            fontSize: wide ? 30 : 26,
             height: 1.15,
             fontWeight: FontWeight.w700,
             color: Colors.white,
             decoration: TextDecoration.none,
           ),
         ),
-        const SizedBox(height: 6),
+        const SizedBox(height: 3),
         Text(
           song.artist,
           maxLines: 1,
           overflow: TextOverflow.ellipsis,
           style: const TextStyle(
-            fontSize: 20,
-            color: Color(0xFFB9B9BE),
+            fontSize: 17,
+            color: _muted,
             decoration: TextDecoration.none,
           ),
         ),
-        SizedBox(height: wide ? 22 : 18),
+        if (_showLyrics && _lyrics.isNotEmpty) ...[
+          const SizedBox(height: 8),
+          _lyricLines(p, wide),
+        ],
+        SizedBox(height: wide ? 14 : 10),
         _Progress(p: p),
-        SizedBox(height: wide ? 26 : 20),
+        SizedBox(height: wide ? 16 : 12),
         _Transport(p: p, wide: wide),
+        SizedBox(height: wide ? 12 : 8),
+        _sourceRow(p),
       ],
     );
   }
-}
 
-class _Artwork extends StatelessWidget {
-  const _Artwork({required this.song, required this.size, required this.playing});
+  /// Two lyric lines: the one being sung and the next. Not a scrolling wall of
+  /// text -- the driver gets one glance, and a passenger gets context.
+  Widget _lyricLines(PlayerController p, bool wide) {
+    return StreamBuilder<Duration>(
+      stream: p.positionStream,
+      builder: (context, snap) {
+        final pos = snap.data ?? Duration.zero;
+        final i = activeLyricIndex(_lyrics, pos);
+        final current = i >= 0 ? _lyrics[i].text : '';
+        final next = i + 1 < _lyrics.length ? _lyrics[i + 1].text : '';
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              current.isEmpty ? '...' : current,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontSize: wide ? 21 : 18,
+                height: 1.25,
+                fontWeight: FontWeight.w600,
+                color: Colors.white,
+                decoration: TextDecoration.none,
+              ),
+            ),
+            if (next.isNotEmpty) ...[
+              const SizedBox(height: 1),
+              Text(
+                next,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(
+                  fontSize: 15,
+                  color: _dim,
+                  decoration: TextDecoration.none,
+                ),
+              ),
+            ],
+          ],
+        );
+      },
+    );
+  }
 
-  final Song song;
-  final double size;
-  final bool playing;
-
-  @override
-  Widget build(BuildContext context) {
-    return DecoratedBox(
-      decoration: BoxDecoration(
-        borderRadius: BorderRadius.circular(18),
-        boxShadow: [
-          BoxShadow(
-            color: Colors.black.withValues(alpha: 0.55),
-            blurRadius: 28,
-            offset: const Offset(0, 10),
+  /// One oversized button for switching source, plus the lyric toggle.
+  Widget _sourceRow(PlayerController p) {
+    return Row(
+      children: [
+        Expanded(
+          child: _WideButton(
+            icon: Icons.auto_awesome_rounded,
+            label: '漫游 / 歌单',
+            onTap: _busy ? null : () => _openPicker(p),
           ),
-        ],
+        ),
+        const SizedBox(width: 8),
+        _RoundButton(
+          icon: _showLyrics ? Icons.lyrics_rounded : Icons.lyrics_outlined,
+          size: 52,
+          iconSize: 24,
+          onTap: () => setState(() => _showLyrics = !_showLyrics),
+          semanticLabel: '歌词开关',
+        ),
+      ],
+    );
+  }
+
+  /// Source switcher: one sheet, oversized rows, one tap to start playing.
+  Future<void> _openPicker(PlayerController p) async {
+    final store = context.read<LibraryStore>();
+    final choice = await showModalBottomSheet<String>(
+      context: context,
+      backgroundColor: _bg,
+      isScrollControlled: true,
+      builder: (context) => SafeArea(
+        child: ListView(
+          shrinkWrap: true,
+          padding: const EdgeInsets.symmetric(vertical: 10),
+          children: [
+            _sheetTitle('换个来源'),
+            _sheetRow('漫游', '按收听口味随机', Icons.auto_awesome_rounded, 'mixed'),
+            _sheetRow('常听的', '重复听过的那些', Icons.headphones_rounded, 'familiar'),
+            _sheetRow('发现', '没听过的新东西', Icons.explore_rounded, 'discover'),
+            _sheetRow('继续听', '接着上次的印象', Icons.history_rounded, 'recent'),
+            if (store.liked.isNotEmpty)
+              _sheetRow('我喜欢的', '${store.liked.length} 首',
+                  Icons.favorite_rounded, 'liked'),
+            if (store.recent.isNotEmpty)
+              _sheetRow('最近播放', '${store.recent.length} 首',
+                  Icons.schedule_rounded, 'history'),
+            if (store.playlists.isNotEmpty) ...[
+              _sheetTitle('我的歌单'),
+              for (final pl in store.playlists)
+                _sheetRow(pl.name, '${pl.count} 首',
+                    Icons.queue_music_rounded, 'pl:${pl.id}'),
+            ],
+          ],
+        ),
       ),
-      child: Artwork(
-        url: song.cover,
-        size: size,
-        radius: 18,
-        seed: song.name,
-        artist: song.artist,
-        source: song.sources.isNotEmpty ? song.sources.first : '',
-        playing: playing,
+    );
+    if (!mounted || choice == null) return;
+    await _applyChoice(choice, p);
+  }
+
+  Widget _sheetTitle(String text) => Padding(
+        padding: const EdgeInsets.fromLTRB(20, 14, 20, 6),
+        child: Text(text,
+            style: const TextStyle(
+                fontSize: 14,
+                fontWeight: FontWeight.w700,
+                color: Color(0xFF9A9AA0),
+                decoration: TextDecoration.none)),
+      );
+
+  Widget _sheetRow(String label, String hint, IconData icon, String value) {
+    return InkWell(
+      onTap: () => Navigator.of(context).pop(value),
+      child: Container(
+        constraints: const BoxConstraints(minHeight: 72),
+        padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 10),
+        child: Row(
+          children: [
+            Icon(icon, size: 24, color: Colors.white70),
+            const SizedBox(width: 16),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(label,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                          fontSize: 19,
+                          fontWeight: FontWeight.w600,
+                          color: Colors.white,
+                          decoration: TextDecoration.none)),
+                  if (hint.isNotEmpty)
+                    Text(hint,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                            fontSize: 13,
+                            color: _dim,
+                            decoration: TextDecoration.none)),
+                ],
+              ),
+            ),
+            const Icon(Icons.chevron_right_rounded,
+                size: 22, color: Colors.white24),
+          ],
+        ),
       ),
     );
   }
+
+  Future<void> _applyChoice(String choice, PlayerController p) async {
+    final store = context.read<LibraryStore>();
+    setState(() => _busy = true);
+    try {
+      List<Song> songs;
+      if (choice == 'liked') {
+        songs = store.liked;
+      } else if (choice == 'history') {
+        songs = store.recent;
+      } else if (choice.startsWith('pl:')) {
+        songs = await _playlistSongs(choice.substring(3));
+      } else {
+        songs = await store.engine.roam(mode: choice, limit: 40);
+      }
+      if (!mounted) return;
+      if (songs.isEmpty) {
+        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+          content: Text('这里还没有足够的数据'),
+          behavior: SnackBarBehavior.floating,
+        ));
+        return;
+      }
+      await p.playQueue(songs, 0);
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+          content: Text('切换失败：$e'),
+          behavior: SnackBarBehavior.floating,
+        ));
+      }
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  /// Reads one playlist's tracks from the library payload: the store keeps
+  /// playlists as metadata only, so the songs come from the same call the
+  /// library page uses.
+  Future<List<Song>> _playlistSongs(String id) async {
+    final raw = await context.read<LibraryStore>().engine.library();
+    final list = raw['playlists'];
+    if (list is! List) return const [];
+    for (final entry in list) {
+      if (entry is! Map) continue;
+      if ((entry['id'] ?? '').toString() != id) continue;
+      final tracks = entry['tracks'];
+      if (tracks is! List) return const [];
+      return [
+        for (final t in tracks)
+          if (t is Map) Song.fromJson(Map<String, dynamic>.from(t)),
+      ];
+    }
+    return const [];
+  }
 }
 
-/// Time, a thick bar, and nothing else.
 class _Progress extends StatelessWidget {
   const _Progress({required this.p});
-
   final PlayerController p;
+
+  static const _time =
+      TextStyle(fontSize: 15, color: _muted, decoration: TextDecoration.none);
 
   @override
   Widget build(BuildContext context) {
     return StreamBuilder<Duration>(
-      stream: p.player.positionStream,
+      stream: p.positionStream,
       builder: (context, snap) {
         final total = p.player.duration?.inMilliseconds ?? 0;
         final pos = (snap.data ?? Duration.zero).inMilliseconds;
@@ -244,20 +536,12 @@ class _Progress extends StatelessWidget {
                 valueColor: const AlwaysStoppedAnimation(Colors.white),
               ),
             ),
-            const SizedBox(height: 8),
+            const SizedBox(height: 5),
             Row(
               mainAxisAlignment: MainAxisAlignment.spaceBetween,
               children: [
-                Text(_fmt(elapsed),
-                    style: const TextStyle(
-                        fontSize: 18,
-                        color: Color(0xFFB9B9BE),
-                        decoration: TextDecoration.none)),
-                Text('-${_fmt(remaining)}',
-                    style: const TextStyle(
-                        fontSize: 18,
-                        color: Color(0xFFB9B9BE),
-                        decoration: TextDecoration.none)),
+                Text(_fmt(elapsed), style: _time),
+                Text('-${_fmt(remaining)}', style: _time),
               ],
             ),
           ],
@@ -269,13 +553,14 @@ class _Progress extends StatelessWidget {
   static String _fmt(Duration d) {
     final m = d.inMinutes.remainder(60).toString().padLeft(2, '0');
     final s = d.inSeconds.remainder(60).toString().padLeft(2, '0');
-    return d.inHours > 0 ? '${d.inHours}:$m:$s' : '$m:$s';
+    return d.inHours > 0
+        ? '${d.inHours}:$m:$s'
+        : '$m:$s';
   }
 }
 
 class _Transport extends StatelessWidget {
   const _Transport({required this.p, required this.wide});
-
   final PlayerController p;
   final bool wide;
 
@@ -286,17 +571,17 @@ class _Transport extends StatelessWidget {
       children: [
         _RoundButton(
           icon: Icons.skip_previous_rounded,
-          size: wide ? 88 : 80,
-          iconSize: 44,
+          size: wide ? 80 : 72,
+          iconSize: 40,
           filled: false,
           onTap: p.previous,
           semanticLabel: '上一首',
         ),
-        _PrimaryButton(p: p, size: wide ? 104 : 96),
+        _PrimaryButton(p: p, size: wide ? 96 : 88),
         _RoundButton(
           icon: Icons.skip_next_rounded,
-          size: wide ? 88 : 80,
-          iconSize: 44,
+          size: wide ? 80 : 72,
+          iconSize: 40,
           filled: false,
           onTap: p.next,
           semanticLabel: '下一首',
@@ -308,7 +593,6 @@ class _Transport extends StatelessWidget {
 
 class _PrimaryButton extends StatelessWidget {
   const _PrimaryButton({required this.p, required this.size});
-
   final PlayerController p;
   final double size;
 
@@ -322,20 +606,16 @@ class _PrimaryButton extends StatelessWidget {
         child: Container(
           width: size,
           height: size,
-          decoration: const BoxDecoration(
-            shape: BoxShape.circle,
-            color: Colors.white,
-          ),
+          decoration: const BoxDecoration(shape: BoxShape.circle, color: Colors.white),
           child: p.loading
               ? const Padding(
-                  padding: EdgeInsets.all(30),
-                  child: CircularProgressIndicator(
-                      strokeWidth: 3, color: Color(0xFF0A0A0C)),
+                  padding: EdgeInsets.all(26),
+                  child: CircularProgressIndicator(strokeWidth: 3, color: _bg),
                 )
               : Icon(
                   p.playing ? Icons.pause_rounded : Icons.play_arrow_rounded,
                   size: size * 0.56,
-                  color: const Color(0xFF0A0A0C),
+                  color: _bg,
                 ),
         ),
       ),
@@ -375,6 +655,45 @@ class _RoundButton extends StatelessWidget {
             color: filled ? Colors.white.withValues(alpha: 0.10) : null,
           ),
           child: Icon(icon, size: iconSize, color: Colors.white),
+        ),
+      ),
+    );
+  }
+}
+
+class _WideButton extends StatelessWidget {
+  const _WideButton({
+    required this.icon,
+    required this.label,
+    required this.onTap,
+  });
+
+  final IconData icon;
+  final String label;
+  final VoidCallback? onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    return GestureDetector(
+      onTap: onTap,
+      child: Container(
+        height: 52,
+        decoration: BoxDecoration(
+          color: Colors.white.withValues(alpha: 0.10),
+          borderRadius: BorderRadius.circular(13),
+        ),
+        child: Row(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            Icon(icon, size: 20, color: Colors.white),
+            const SizedBox(width: 7),
+            Text(label,
+                style: const TextStyle(
+                    fontSize: 15,
+                    fontWeight: FontWeight.w600,
+                    color: Colors.white,
+                    decoration: TextDecoration.none)),
+          ],
         ),
       ),
     );

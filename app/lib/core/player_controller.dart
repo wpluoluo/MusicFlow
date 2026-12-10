@@ -155,6 +155,13 @@ class PlayerController extends ChangeNotifier {
   /// Derived, kept so existing call sites read naturally.
   bool get loading => phase == PlaybackPhase.loading;
   bool get playing => phase == PlaybackPhase.playing;
+
+  /// Whether audio is actually running right now.
+  ///
+  /// [phase] is the displayed state, and during a slow resolve it reads "loading"
+  /// while the previous track is still audible. Controls have to follow the audio,
+  /// not the label, or the pause button disappears exactly when the user needs it.
+  bool get audioRunning => _player.playing;
   String? get error => _error;
   PlayMode get mode => _mode;
   bool get shuffle => _mode == PlayMode.shuffle;

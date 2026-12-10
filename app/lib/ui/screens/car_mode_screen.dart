@@ -632,20 +632,20 @@ class _PrimaryButton extends StatelessWidget {
   Widget build(BuildContext context) {
     return Semantics(
       button: true,
-      label: p.playing ? '暂停' : '播放',
+      label: p.audioRunning ? '暂停' : '播放',
       child: GestureDetector(
         onTap: p.toggle,
         child: Container(
           width: size,
           height: size,
           decoration: const BoxDecoration(shape: BoxShape.circle, color: Colors.white),
-          child: p.loading
+          child: p.loading && !p.audioRunning
               ? const Padding(
                   padding: EdgeInsets.all(26),
                   child: CircularProgressIndicator(strokeWidth: 3, color: _bg),
                 )
               : Icon(
-                  p.playing ? Icons.pause_rounded : Icons.play_arrow_rounded,
+                  p.audioRunning ? Icons.pause_rounded : Icons.play_arrow_rounded,
                   size: size * 0.56,
                   color: _bg,
                 ),

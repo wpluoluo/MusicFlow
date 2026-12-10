@@ -325,7 +325,7 @@ class _NowPlayingScreenState extends State<NowPlayingScreen> {
                       color: scheme.primary.withValues(alpha: 0.10),
                     ),
                   ),
-                  pl.loading
+                  pl.loading && !pl.audioRunning
                       ? SizedBox(
                           width: 26,
                           height: 26,
@@ -333,7 +333,7 @@ class _NowPlayingScreenState extends State<NowPlayingScreen> {
                               strokeWidth: 2.4, color: scheme.primary),
                         )
                       : Icon(
-                          pl.playing
+                          pl.audioRunning
                               ? Icons.pause_rounded
                               : Icons.play_arrow_rounded,
                           size: 52,

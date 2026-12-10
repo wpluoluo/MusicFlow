@@ -40,7 +40,7 @@ class MusicFlowAudioHandler extends BaseAudioHandler with SeekHandler {
       mediaItem.add(_toMediaItem(song));
     }
 
-    final playing = controller.playing;
+    final playing = controller.audioRunning;
     if (playing != _lastPlaying) {
       _lastPlaying = playing;
     }

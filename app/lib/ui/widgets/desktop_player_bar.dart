@@ -1133,7 +1133,7 @@ class _GlowPlayButtonState extends State<_GlowPlayButton> {
                     ),
                   ),
                 ),
-                p.loading
+                p.loading && !p.audioRunning
                     ? SizedBox(
                         width: 20,
                         height: 20,
@@ -1143,7 +1143,7 @@ class _GlowPlayButtonState extends State<_GlowPlayButton> {
                         ),
                       )
                     : Icon(
-                        p.playing
+                        p.audioRunning
                             ? Icons.pause_rounded
                             : Icons.play_arrow_rounded,
                         size: 30,

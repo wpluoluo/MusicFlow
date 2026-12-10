@@ -156,7 +156,7 @@ class _MobilePlayerBarState extends State<MobilePlayerBar> {
         onTap: p.toggle,
         radius: 26,
         child: Center(
-          child: p.loading
+          child: p.loading && !p.audioRunning
               ? SizedBox(
                   width: 22,
                   height: 22,
@@ -180,7 +180,7 @@ class _MobilePlayerBarState extends State<MobilePlayerBar> {
                     ],
                   ),
                   child: Icon(
-                    p.playing
+                    p.audioRunning
                         ? Icons.pause_rounded
                         : Icons.play_arrow_rounded,
                     size: compact ? 22 : 26,

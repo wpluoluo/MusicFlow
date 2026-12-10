@@ -23,11 +23,16 @@ if errorlevel 1 (echo flutter build failed & exit /b 1)
 echo === packaging portable folder ===
 REM Single-config Ninja installs into runner/ itself; runner\Release never exists.
 set SRC=F:\MusicFlow\app\build\windows\x64\runner
+REM Flutter has emitted into runner\Release as well as runner\ itself depending on
+REM the toolchain version. Copying the wrong one shipped a previous build's UI, so
+REM pick whichever actually contains the executable.
+if exist "%SRC%\Release\MusicFlow.exe" set SRC=%SRC%\Release
 set OUT=F:\MusicFlow\build\portable\MusicFlow
 if exist "%OUT%" rmdir /s /q "%OUT%"
 mkdir "%OUT%"
 
 REM Everything the app needs at runtime, nothing it does not.
+if not exist "%SRC%\musicflow_app.exe" (echo 找不到编译产物 %SRC% & exit /b 1)
 copy /y "%SRC%\musicflow_app.exe" "%OUT%\MusicFlow.exe" >nul
 copy /y "F:\MusicFlow\build\musicflow-engine.exe" "%OUT%\musicflow-engine.exe" >nul
 xcopy /e /i /q /y "%SRC%\data" "%OUT%\data" >nul

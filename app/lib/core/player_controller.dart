@@ -208,35 +208,61 @@ class PlayerController extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// Guards against overlapping transitions.
+  ///
+  /// Resolving a track is a network round trip. Without this, a second tap lands
+  /// while the first is still resolving, two loads interleave and the index ends
+  /// up ahead of whatever actually plays.
+  bool _advancing = false;
+
   Future<void> next() async {
-    if (_queue.isEmpty) return;
-    switch (_mode) {
-      case PlayMode.shuffle:
-        if (_queue.length == 1) return;
-        var n = _index;
-        while (n == _index) {
-          n = DateTime.now().microsecondsSinceEpoch % _queue.length;
-        }
-        _index = n;
-      case PlayMode.sequential:
-        // Stop at the end instead of wrapping around.
-        if (_index >= _queue.length - 1) {
-          await _player.pause();
-          notifyListeners();
-          return;
-        }
-        _index++;
-      case PlayMode.listLoop:
-      case PlayMode.singleLoop:
-        _index = (_index + 1) % _queue.length;
+    if (_queue.isEmpty || _advancing) return;
+    if (_queue.length == 1) {
+      // Nothing to advance to. Restart rather than going silent: pausing here made
+      // the button look broken on a one-song queue.
+      await _player.seek(Duration.zero);
+      if (!_player.playing) unawaited(_player.play());
+      notifyListeners();
+      return;
     }
-    await _loadCurrent(autoPlay: true);
+    _advancing = true;
+    try {
+      switch (_mode) {
+        case PlayMode.shuffle:
+          var n = _index;
+          while (n == _index) {
+            n = DateTime.now().microsecondsSinceEpoch % _queue.length;
+          }
+          _index = n;
+        case PlayMode.sequential:
+          // Sequential wraps at the end: pressing next has to do something
+          // visible, or it reads as a dead button.
+          _index = (_index + 1) % _queue.length;
+        case PlayMode.listLoop:
+        case PlayMode.singleLoop:
+          _index = (_index + 1) % _queue.length;
+      }
+      await _loadCurrent(autoPlay: true);
+    } finally {
+      _advancing = false;
+    }
   }
 
   Future<void> previous() async {
-    if (_queue.isEmpty) return;
-    _index = (_index - 1 + _queue.length) % _queue.length;
-    await _loadCurrent(autoPlay: true);
+    if (_queue.isEmpty || _advancing) return;
+    if (_queue.length == 1) {
+      await _player.seek(Duration.zero);
+      if (!_player.playing) unawaited(_player.play());
+      notifyListeners();
+      return;
+    }
+    _advancing = true;
+    try {
+      _index = (_index - 1 + _queue.length) % _queue.length;
+      await _loadCurrent(autoPlay: true);
+    } finally {
+      _advancing = false;
+    }
   }
 
   /// Retries the current track, used by the error strip in the player bar.

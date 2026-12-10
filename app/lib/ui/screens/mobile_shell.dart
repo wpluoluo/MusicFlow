@@ -116,8 +116,8 @@ class _MobileShellState extends State<MobileShell> {
   /// obvious at a glance.
   Widget _landscapeRail(ColorScheme scheme) {
     return Container(
-      width: 118,
-      padding: const EdgeInsets.fromLTRB(8, 8, 8, 8),
+      width: 152,
+      padding: const EdgeInsets.fromLTRB(10, 10, 6, 10),
       child: Column(
         children: [
           for (var i = 0; i < _entries.length; i++) ...[
@@ -136,7 +136,7 @@ class _MobileShellState extends State<MobileShell> {
 }
 
 /// One navigation card in the landscape rail.
-class _RailCard extends StatelessWidget {
+class _RailCard extends StatefulWidget {
   const _RailCard({
     required this.icon,
     required this.label,
@@ -150,46 +150,100 @@ class _RailCard extends StatelessWidget {
   final VoidCallback onTap;
 
   @override
+  State<_RailCard> createState() => _RailCardState();
+}
+
+class _RailCardState extends State<_RailCard> {
+  bool _down = false;
+
+  @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
+    final on = widget.selected;
+
+    // Selected uses the accent as a full gradient with white content; unselected
+    // stays a quiet translucent surface. The difference has to be obvious at a
+    // glance because it is also the only indicator of the current section.
     return GestureDetector(
-      onTap: onTap,
-      child: AnimatedContainer(
-        duration: const Duration(milliseconds: 160),
+      onTapDown: (_) => setState(() => _down = true),
+      onTapUp: (_) => setState(() => _down = false),
+      onTapCancel: () => setState(() => _down = false),
+      onTap: widget.onTap,
+      child: AnimatedScale(
+        scale: _down ? 0.96 : 1.0,
+        duration: const Duration(milliseconds: 110),
         curve: Curves.easeOut,
-        height: 78,
-        decoration: BoxDecoration(
-          borderRadius: BorderRadius.circular(14),
-          gradient: selected
-              ? LinearGradient(colors: [
-                  scheme.primary.withValues(alpha: 0.95),
-                  Color.lerp(scheme.primary, Colors.white, 0.25)!,
-                ])
-              : null,
-          color: selected ? null : scheme.onSurface.withValues(alpha: 0.05),
-          border: Border.all(
-            color: selected
-                ? Colors.white.withValues(alpha: 0.18)
-                : scheme.onSurface.withValues(alpha: 0.07),
+        child: AnimatedContainer(
+          duration: const Duration(milliseconds: 180),
+          curve: Curves.easeOut,
+          margin: const EdgeInsets.only(bottom: 10),
+          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 10),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(18),
+            gradient: on
+                ? LinearGradient(
+                    begin: Alignment.topLeft,
+                    end: Alignment.bottomRight,
+                    colors: [
+                      scheme.primary,
+                      Color.lerp(scheme.primary, Colors.white, 0.30)!,
+                    ],
+                  )
+                : null,
+            color: on ? null : scheme.onSurface.withValues(alpha: 0.055),
+            border: Border.all(
+              color: on
+                  ? Colors.white.withValues(alpha: 0.22)
+                  : scheme.onSurface.withValues(alpha: 0.07),
+            ),
+            boxShadow: on
+                ? [
+                    BoxShadow(
+                      color: scheme.primary.withValues(alpha: 0.35),
+                      blurRadius: 16,
+                      offset: const Offset(0, 5),
+                    ),
+                  ]
+                : null,
           ),
-        ),
-        child: Column(
-          mainAxisAlignment: MainAxisAlignment.center,
-          children: [
-            Icon(icon,
-                size: 26,
-                color: selected
-                    ? Colors.white
-                    : scheme.onSurface.withValues(alpha: 0.62)),
-            const SizedBox(height: 6),
-            Text(label,
+          child: Column(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              // Badge keeps the glyph optically centred regardless of icon shape.
+              Container(
+                width: 38,
+                height: 38,
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  color: on
+                      ? Colors.white.withValues(alpha: 0.22)
+                      : scheme.onSurface.withValues(alpha: 0.08),
+                ),
+                child: Icon(
+                  widget.icon,
+                  size: 21,
+                  color: on
+                      ? Colors.white
+                      : scheme.onSurface.withValues(alpha: 0.70),
+                ),
+              ),
+              const SizedBox(height: 8),
+              Text(
+                widget.label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                textAlign: TextAlign.center,
                 style: TextStyle(
-                    fontSize: 13,
-                    fontWeight: FontWeight.w600,
-                    color: selected
-                        ? Colors.white
-                        : scheme.onSurface.withValues(alpha: 0.55))),
-          ],
+                  fontSize: 13.5,
+                  height: 1.1,
+                  fontWeight: FontWeight.w600,
+                  color: on
+                      ? Colors.white
+                      : scheme.onSurface.withValues(alpha: 0.66),
+                ),
+              ),
+            ],
+          ),
         ),
       ),
     );

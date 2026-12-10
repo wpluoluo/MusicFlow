@@ -8,6 +8,8 @@ import 'package:media_kit/media_kit.dart';
 
 import 'desktop_audio.dart';
 import 'audio_meter.dart';
+import 'beat_client.dart';
+import 'beat_grid.dart';
 import 'engine_client.dart';
 import 'play_mode.dart';
 import 'playback_phase.dart';
@@ -27,7 +29,10 @@ class PlayerController extends ChangeNotifier {
         final m = AudioMeter(_mpv!);
         _meter = m;
         m.start();
-        m.addListener(() => energy.value = m.level);
+        m.addListener(() {
+          energy.value = m.level;
+          if (_beatGrid == null) pulse.value = m.level;
+        });
       } catch (e) {
         debugPrint('[player] desktop mpv unavailable: $e');
         _mpv = null;
@@ -114,6 +119,17 @@ class PlayerController extends ChangeNotifier {
   AudioMeter? get meter => _meter;
   final ValueNotifier<double> energy = ValueNotifier<double>(0);
 
+  /// What the pulse visualiser should draw, 0..1.
+  ///
+  /// Beat grid when the track has been analysed, live metering otherwise. One
+  /// value so the widgets never have to know which source is in play.
+  final ValueNotifier<double> pulse = ValueNotifier<double>(0);
+
+  bool _disposed = false;
+  BeatGrid? _beatGrid;
+  BeatGrid? get beatGrid => _beatGrid;
+  StreamSubscription<Duration>? _beatSub;
+
   bool get isDesktopAudio =>
       !kIsWeb && (Platform.isWindows || Platform.isLinux || Platform.isMacOS);
   late final AudioPlayer _player = AudioPlayer(
@@ -198,6 +214,7 @@ class PlayerController extends ChangeNotifier {
       _error = null;
       _current = resolved;
       await _player.setUrl(resolved.url);
+      unawaited(_loadBeats(song));
       // New source: allow its completion to be handled once.
       _completedFor = null;
       if (autoPlay) unawaited(_player.play());
@@ -216,6 +233,42 @@ class PlayerController extends ChangeNotifier {
       _resolving = false;
       _notify();
     }
+  }
+
+  /// Attaches the precomputed rhythm for [song], if the engine has it.
+  ///
+  /// Fire-and-forget: the track is already playing by the time this resolves, and
+  /// a miss just leaves the metering fallback in place.
+  Future<void> _loadBeats(Song song) async {
+    final key = song.key;
+
+    var grid = await fetchBeatGrid(key);
+    if (grid == null) {
+      // Not analysed yet: start an in-memory pass and wait briefly for it. Four
+      // polls at 1.2 s covers a typical decode of the first forty seconds.
+      unawaited(requestBeatAnalysis(song));
+      for (var i = 0; i < 4 && grid == null; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 1200));
+        if (_disposed || currentSong?.key != key) return;
+        grid = await fetchBeatGrid(key);
+      }
+    }
+    if (_disposed) return;
+    if (currentSong?.key != key) return; // track changed while we waited
+
+    await _beatSub?.cancel();
+    _beatSub = null;
+    _beatGrid = (grid != null && grid.usable) ? grid : null;
+    if (_beatGrid == null) {
+      pulse.value = energy.value;
+      return;
+    }
+    _beatSub = _player.positionStream.listen((pos) {
+      final grid = _beatGrid;
+      if (grid == null) return;
+      // Scaled, not switched: an uncertain rhythm still moves, just less.
+      pulse.value = grid.punchAt(pos.inMilliseconds) * grid.intensity;
+    });
   }
 
   Future<void> toggle() async {
@@ -407,6 +460,9 @@ class PlayerController extends ChangeNotifier {
 
   @override
   void dispose() {
+    _disposed = true;
+    unawaited(_beatSub?.cancel() ?? Future<void>.value());
+    pulse.dispose();
     for (final sub in _playerSubs) {
       unawaited(sub.cancel());
     }

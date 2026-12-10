@@ -222,6 +222,12 @@ func StartDownload(req DownloadRequest) string {
 
 		res := Download(req)
 
+		if res.OK {
+			// Rhythm analysis runs on its own worker: the enqueue cannot block
+			// and a full queue simply leaves the track with the fallback pulse.
+			EnqueueBeatAnalysis(req.Song.key(), res.Path)
+		}
+
 		jobsMu.Lock()
 		defer jobsMu.Unlock()
 		if res.OK {

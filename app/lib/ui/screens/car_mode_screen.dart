@@ -177,7 +177,7 @@ class _CarModeScreenState extends State<CarModeScreen>
             alignment: Alignment.center,
             children: [
               ValueListenableBuilder<double>(
-                valueListenable: p.energy,
+                valueListenable: p.pulse,
                 builder: (context, level, _) => AnimatedBuilder(
                   animation: _idle,
                   builder: (context, _) {
@@ -209,7 +209,7 @@ class _CarModeScreenState extends State<CarModeScreen>
                 ),
               ),
               ValueListenableBuilder<double>(
-                valueListenable: p.energy,
+                valueListenable: p.pulse,
                 builder: (context, level, child) {
                   final v = level > 0.01
                       ? level.clamp(0.0, 1.0)

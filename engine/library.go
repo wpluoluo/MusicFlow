@@ -45,6 +45,11 @@ var (
 )
 
 func libraryPath() string {
+	// Env first, every time: caching it made the value depend on which code ran
+	// first, which broke tests that point the library at a temp file.
+	if v := strings.TrimSpace(os.Getenv("MUSICFLOW_LIBRARY")); v != "" {
+		return v
+	}
 	if libPath != "" {
 		return libPath
 	}

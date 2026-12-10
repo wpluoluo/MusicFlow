@@ -681,6 +681,51 @@ mux.HandleFunc("/library/read-backup", func(w http.ResponseWriter, r *http.Reque
 	// ---- roaming ----
 
 	// /roam builds a queue from the local listening profile.
+	// Analyse what is already on disk once, in the background.
+	SweepDownloadsForBeats(defaultDownloadDir())
+
+	mux.HandleFunc("/beats/analyze", func(w http.ResponseWriter, r *http.Request) {
+		// Fire and forget: the caller is playing audio and should not wait.
+		var s Song
+		if err := json.NewDecoder(r.Body).Decode(&s); err != nil {
+			http.Error(w, "bad body", http.StatusBadRequest)
+			return
+		}
+		if s.Name == "" {
+			http.Error(w, "missing name", http.StatusBadRequest)
+			return
+		}
+		key := s.key()
+		go func() {
+			// Prefer a source that ships a decodable format; a kuwo AAC stream is
+			// unreadable even though the same track exists as MP3 elsewhere.
+			if url, ok := resolveDecodable(s); ok {
+				EnqueueBeatFromURL(key, url)
+			}
+		}()
+		w.WriteHeader(http.StatusAccepted)
+	})
+
+	// Platform decoders deliver raw PCM here; see beats_ingest.go.
+	mux.HandleFunc("/beats/ingest", handleBeatsIngest)
+
+	mux.HandleFunc("/beats/stats", func(w http.ResponseWriter, r *http.Request) {
+		total, analysed, confident := BeatStats()
+		writeJSON(w, map[string]any{
+			"entries": total, "analysed": analysed, "confident": confident,
+		})
+	})
+
+	mux.HandleFunc("/beats", func(w http.ResponseWriter, r *http.Request) {
+		grid, ok := BeatGridFor(r.URL.Query().Get("key"))
+		if !ok {
+			// Not analysed yet is normal, not an error worth a stack trace.
+			http.Error(w, "not analysed", http.StatusNotFound)
+			return
+		}
+		writeJSON(w, grid)
+	})
+
 	mux.HandleFunc("/roam", func(w http.ResponseWriter, r *http.Request) {
 		mode := r.URL.Query().Get("mode")
 		if mode == "" {

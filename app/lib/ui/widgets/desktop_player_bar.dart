@@ -536,9 +536,11 @@ class _Transport extends StatelessWidget {
                 padding: const EdgeInsets.all(3),
                 child: Icon(
                   _modeIcon(p.mode),
-                  size: 18,
+                  size: 20,
+                  // Sequential used to be dimmed to 42%, which made the glyph
+                  // unreadable and easy to mistake for decoration.
                   color: p.mode == PlayMode.sequential
-                      ? scheme.onSurface.withValues(alpha: 0.42)
+                      ? scheme.onSurface.withValues(alpha: 0.72)
                       : scheme.primary,
                 ),
               ),
@@ -1046,7 +1048,7 @@ class _UtilitiesState extends State<_Utilities> {
 }
 
 IconData _modeIcon(PlayMode mode) => switch (mode) {
-      PlayMode.sequential => Icons.playlist_play_rounded,
+      PlayMode.sequential => Icons.format_list_numbered_rounded,
       PlayMode.listLoop => Icons.repeat_rounded,
       PlayMode.singleLoop => Icons.repeat_one_rounded,
       PlayMode.shuffle => Icons.shuffle_rounded,

@@ -261,7 +261,7 @@ class _MobilePlayerBarState extends State<MobilePlayerBar> {
 
   Widget _modeButton(PlayerController p, ColorScheme scheme) {
     final icon = switch (p.mode) {
-      PlayMode.sequential => Icons.playlist_play_rounded,
+      PlayMode.sequential => Icons.format_list_numbered_rounded,
       PlayMode.listLoop => Icons.repeat_rounded,
       PlayMode.singleLoop => Icons.repeat_one_rounded,
       PlayMode.shuffle => Icons.shuffle_rounded,

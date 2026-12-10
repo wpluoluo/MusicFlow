@@ -273,7 +273,7 @@ class _NowPlayingScreenState extends State<NowPlayingScreen> {
   }
 
   IconData _modeIcon(PlayMode mode) => switch (mode) {
-        PlayMode.sequential => Icons.playlist_play_rounded,
+        PlayMode.sequential => Icons.format_list_numbered_rounded,
         PlayMode.listLoop => Icons.repeat_rounded,
         PlayMode.singleLoop => Icons.repeat_one_rounded,
         PlayMode.shuffle => Icons.shuffle_rounded,

@@ -704,7 +704,7 @@ class _ModeButton extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final (icon, label) = switch (mode) {
-      PlayMode.sequential => (Icons.playlist_play_rounded, '顺序'),
+      PlayMode.sequential => (Icons.format_list_numbered_rounded, '顺序'),
       PlayMode.listLoop => (Icons.repeat_rounded, '循环'),
       PlayMode.singleLoop => (Icons.repeat_one_rounded, '单曲'),
       PlayMode.shuffle => (Icons.shuffle_rounded, '随机'),

@@ -10,6 +10,7 @@ import 'desktop_audio.dart';
 import 'audio_meter.dart';
 import 'engine_client.dart';
 import 'play_mode.dart';
+import 'playback_phase.dart';
 import 'playback_rules.dart';
 import 'models.dart';
 
@@ -34,15 +35,11 @@ class PlayerController extends ChangeNotifier {
     }
     // Advance when a track finishes. Without this the player simply stopped at
     // the end of every song, which made the queue and loop modes meaningless.
-    _playerSubs.add(_player.playerStateStream.listen((state) {
-      // playing flips without any call from us (focus loss, headset button, track
-      // end), so the UI has to follow the player rather than our own calls.
-      if (state.playing != _lastPlaying) {
-        _lastPlaying = state.playing;
-        notifyListeners();
-      }
-    }));
+    // The player is a state source, not a set of independent flags. Both streams
+    // only ever feed the phase, and the phase decides what the UI sees.
+    _playerSubs.add(_player.playerStateStream.listen((_) => _syncPhase()));
     _playerSubs.add(_player.processingStateStream.listen((state) {
+      _syncPhase();
       if (state != ProcessingState.completed) return;
       if (_advancing) return;
       // "completed" is a state, not an event: the stream keeps reporting it until
@@ -64,6 +61,21 @@ class PlayerController extends ChangeNotifier {
   }
 
   final math.Random _random = math.Random();
+
+  /// Notifies only when the derived phase actually changes, so the UI rebuilds on
+  /// real transitions rather than on every internal assignment.
+  void _syncPhase() {
+    final now = phase;
+    if (now == _lastPhase) return;
+    _lastPhase = now;
+    notifyListeners();
+  }
+
+  /// Notifies and records the phase that was just published.
+  void _notify() {
+    _lastPhase = phase;
+    notifyListeners();
+  }
 
   bool _advancing = false;
 
@@ -125,8 +137,10 @@ class PlayerController extends ChangeNotifier {
   List<Song> _queue = [];
   int _index = -1;
   Resolved? _current;
-  bool _loading = false;
-  bool _lastPlaying = false;
+  /// True while a track is being resolved. Part of the phase, not a state of its
+  /// own: the interface only ever asks for the phase.
+  bool _resolving = false;
+  PlaybackPhase _lastPhase = PlaybackPhase.idle;
   String? _error;
   PlayMode _mode = PlayMode.sequential;
 
@@ -134,11 +148,21 @@ class PlayerController extends ChangeNotifier {
   Song? get currentSong => (_index >= 0 && _index < _queue.length) ? _queue[_index] : null;
   Resolved? get current => _current;
   List<Song> get queue => List.unmodifiable(_queue);
-  bool get loading => _loading;
+  /// The single source of truth for what the player is doing.
+  PlaybackPhase get phase => derivePhase(
+        hasTrack: currentSong != null,
+        resolving: _resolving,
+        hasError: _error != null,
+        playing: _player.playing,
+        completed: _player.processingState == ProcessingState.completed,
+      );
+
+  /// Derived, kept so existing call sites read naturally.
+  bool get loading => phase == PlaybackPhase.loading;
+  bool get playing => phase == PlaybackPhase.playing;
   String? get error => _error;
   PlayMode get mode => _mode;
   bool get shuffle => _mode == PlayMode.shuffle;
-  bool get playing => _player.playing;
 
   Future<void> playQueue(List<Song> songs, int startIndex) async {
     if (songs.isEmpty) return;
@@ -164,9 +188,9 @@ class PlayerController extends ChangeNotifier {
   Future<void> _loadCurrent({bool autoPlay = false}) async {
     final song = currentSong;
     if (song == null) return;
-    _loading = true;
+    _resolving = true;
     _error = null;
-    notifyListeners();
+    _notify();
     try {
       final resolved = await _engine.resolveWithRetry(song);
       _error = null;
@@ -187,8 +211,8 @@ class PlayerController extends ChangeNotifier {
     } catch (e) {
       _error = '播放失败: $e';
     } finally {
-      _loading = false;
-      notifyListeners();
+      _resolving = false;
+      _notify();
     }
   }
 
@@ -202,7 +226,7 @@ class PlayerController extends ChangeNotifier {
       // awaiting it would hold the rebuild until the track ended.
       unawaited(_player.play());
     }
-    notifyListeners();
+    _notify();
   }
 
   /// Guards against overlapping transitions.
@@ -263,7 +287,7 @@ class PlayerController extends ChangeNotifier {
     await _player.seek(Duration.zero);
     _completedFor = null;
     if (!_player.playing) unawaited(_player.play());
-    notifyListeners();
+    _notify();
   }
 
   /// Rewinds and pauses. Leaving the position at the end made a later play press
@@ -272,14 +296,14 @@ class PlayerController extends ChangeNotifier {
     await _player.pause();
     await _player.seek(Duration.zero);
     _completedFor = null;
-    notifyListeners();
+    _notify();
   }
 
   /// Retries the current track, used by the error strip in the player bar.
   Future<void> retryCurrent() async {
     if (_index < 0 || _index >= _queue.length) return;
     _error = null;
-    notifyListeners();
+    _notify();
     await _loadCurrent(autoPlay: true);
   }
 
@@ -292,7 +316,7 @@ class PlayerController extends ChangeNotifier {
       return;
     }
     _queue.insert(_index + 1, song);
-    notifyListeners();
+    _notify();
   }
 
   /// Appends [song] to the end of the queue.
@@ -304,7 +328,7 @@ class PlayerController extends ChangeNotifier {
       return;
     }
     _queue.add(song);
-    notifyListeners();
+    _notify();
   }
 
   /// Removes the track at [index], keeping the current track playing.
@@ -316,7 +340,7 @@ class PlayerController extends ChangeNotifier {
       _index = -1;
       _current = null;
       _player.stop();
-      notifyListeners();
+      _notify();
       return;
     }
     if (index < _index) {
@@ -327,7 +351,7 @@ class PlayerController extends ChangeNotifier {
       _loadCurrent(autoPlay: _player.playing);
       return;
     }
-    notifyListeners();
+    _notify();
   }
 
   Future<void> seek(Duration d) => _player.seek(d);
@@ -336,7 +360,7 @@ class PlayerController extends ChangeNotifier {
 
   Future<void> setVolume(double v) async {
     await _player.setVolume(v);
-    notifyListeners();
+    _notify();
   }
 
   /// Cycles sequential -> list loop -> single loop -> shuffle -> sequential.
@@ -348,13 +372,13 @@ class PlayerController extends ChangeNotifier {
       PlayMode.shuffle => PlayMode.sequential,
     };
     _applyMode();
-    notifyListeners();
+    _notify();
   }
 
   void setMode(PlayMode mode) {
     _mode = mode;
     _applyMode();
-    notifyListeners();
+    _notify();
   }
 
   void toggleShuffle() {

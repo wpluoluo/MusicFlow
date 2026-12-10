@@ -49,6 +49,11 @@ REM A short readme so the folder is self-explanatory.
 >> "%OUT%\使用说明.txt" echo   musicflow-data\downloads       下载的歌曲
 >> "%OUT%\使用说明.txt" echo   musicflow-data\backups         备份文件
 
+REM Prove the packaged snapshot is the one just built. A stale copy here once
+REM shipped a whole day-old interface because the exit code still looked fine.
+powershell -NoProfile -Command "$a=Get-Item '%SRC%\data\app.so'; $b=Get-Item '%OUT%\data\app.so'; if (-not $b -or $a.Length -ne $b.Length -or [math]::Abs(($a.LastWriteTime - $b.LastWriteTime).TotalSeconds) -gt 5) { exit 1 }"
+if errorlevel 1 (echo PACKAGE VERIFY FAILED: packaged snapshot is not this build & exit /b 1)
+
 echo === done ===
 echo Portable folder: %OUT%
 dir /b "%OUT%"

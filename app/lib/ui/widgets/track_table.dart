@@ -67,10 +67,7 @@ class TrackTable extends StatelessWidget {
           if (!compact)
             SizedBox(width: 46, child: Center(child: Text('收藏', style: style))),
           SizedBox(width: compact ? 44 : 62, child: Text('时长', style: style)),
-          if (!compact) ...[
-            SizedBox(width: 70, child: Text('大小', style: style)),
-            SizedBox(width: 54, child: Text('格式', style: style)),
-          ],
+          if (!compact) SizedBox(width: 70, child: Text('大小', style: style)),
           SizedBox(width: compact ? 24 : 28),
         ],
       ),
@@ -179,20 +176,7 @@ class TrackTable extends StatelessWidget {
                   decoration: TextDecoration.none,
                 )),
           ),
-          if (!compact) ...[
-            const SizedBox(width: 70),
-            SizedBox(
-              width: 54,
-              child: Text(song.sources.first,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    fontSize: 11,
-                    color: scheme.onSurface.withValues(alpha: 0.38),
-                    decoration: TextDecoration.none,
-                  )),
-            ),
-          ],
+
           SizedBox(
             width: 28,
             child: AnchoredButton(

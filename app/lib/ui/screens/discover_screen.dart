@@ -481,7 +481,6 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
                   url: p.cover,
                   seed: p.name,
                   size: cardW,
-                  badge: _sourceBadge(p.source, scheme),
                   onTap: () => openPlaylist(context,
                       source: p.source,
                       id: p.id,
@@ -511,16 +510,6 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
     );
   }
 
-  Widget _sourceBadge(String source, ColorScheme scheme) => Container(
-        padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 2),
-        decoration: BoxDecoration(
-          color: Colors.black.withValues(alpha: 0.55),
-          borderRadius: BorderRadius.circular(4),
-        ),
-        child: Text(source,
-            style: TextStyle(
-                fontSize: 9, color: scheme.onSurface.withValues(alpha: 0.85), fontWeight: FontWeight.w600)),
-      );
 
   /// Recently played, with a play-all action. This is the list people expect to
   /// resume from, so it gets a first-class entry rather than only living in the

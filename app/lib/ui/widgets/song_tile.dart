@@ -125,8 +125,6 @@ class _SongTileState extends State<SongTile> {
                           const SizedBox(width: 6),
                           _badge('VIP', const Color(0xFFE5A00D)),
                         ],
-                        const SizedBox(width: 6),
-                        _badge(song.sources.first, primary),
                       ],
                     ),
                   ],

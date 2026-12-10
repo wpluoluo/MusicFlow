@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
@@ -31,17 +32,23 @@ class PlayerController extends ChangeNotifier {
     }
     // Advance when a track finishes. Without this the player simply stopped at
     // the end of every song, which made the queue and loop modes meaningless.
-    _player.playerStateStream.listen((state) {
+    _playerSubs.add(_player.playerStateStream.listen((state) {
       // playing flips without any call from us (focus loss, headset button, track
       // end), so the UI has to follow the player rather than our own calls.
       if (state.playing != _lastPlaying) {
         _lastPlaying = state.playing;
         notifyListeners();
       }
-    });
-    _player.processingStateStream.listen((state) {
+    }));
+    _playerSubs.add(_player.processingStateStream.listen((state) {
       if (state != ProcessingState.completed) return;
       if (_advancing) return;
+      // "completed" is a state, not an event: the stream keeps reporting it until
+      // a new source is loaded. Handling it twice skipped a track each time, which
+      // is what made the queue drift out of order after playing for a while.
+      final key = _current?.url ?? '';
+      if (key.isNotEmpty && key == _completedFor) return;
+      _completedFor = key;
       _advancing = true;
       Future<void>.microtask(() async {
         try {
@@ -50,10 +57,15 @@ class PlayerController extends ChangeNotifier {
           _advancing = false;
         }
       });
-    });
+    }));
   }
 
   bool _advancing = false;
+
+  /// URL of the source whose completion has already been handled.
+  String? _completedFor;
+
+  final List<StreamSubscription<dynamic>> _playerSubs = [];
 
   /// When false, a finished track stops instead of advancing.
   bool autoNext = true;
@@ -177,6 +189,8 @@ class PlayerController extends ChangeNotifier {
       _error = null;
       _current = resolved;
       await _player.setUrl(resolved.url);
+      // New source: allow its completion to be handled once.
+      _completedFor = null;
       if (autoPlay) unawaited(_player.play());
       unawaited(_engine.recordPlay(song));
       // Cache-on-play: keep a local copy so the track works offline later.
@@ -213,8 +227,6 @@ class PlayerController extends ChangeNotifier {
   /// Resolving a track is a network round trip. Without this, a second tap lands
   /// while the first is still resolving, two loads interleave and the index ends
   /// up ahead of whatever actually plays.
-  bool _advancing = false;
-
   Future<void> next() async {
     if (_queue.isEmpty || _advancing) return;
     if (_queue.length == 1) {
@@ -372,9 +384,12 @@ class PlayerController extends ChangeNotifier {
 
   @override
   void dispose() {
+    for (final sub in _playerSubs) {
+      unawaited(sub.cancel());
+    }
+    _playerSubs.clear();
     _player.dispose();
     super.dispose();
   }
 }
 
-void unawaited(Future<void> f) {}

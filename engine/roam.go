@@ -93,6 +93,14 @@ func splitArtists(raw string) []string {
 	return out
 }
 
+// take returns at most n items.
+func take(in []string, n int) []string {
+	if len(in) <= n {
+		return in
+	}
+	return in[:n]
+}
+
 // topArtists returns the most-played artists, capped for query volume.
 func topArtists(prof TasteProfile, limit int) []string {
 	type kv struct {
@@ -132,9 +140,24 @@ func Roam(mode string, limit int) []Song {
 
 	seen := map[string]bool{}
 	out := make([]Song, 0, limit)
+	// Cap how many tracks one artist may contribute; without it a single
+	// long-standing favourite filled most of the queue.
+	perArtist := limit / 4
+	if perArtist < 3 {
+		perArtist = 3
+	}
+	byArtist := map[string]int{}
 	add := func(s Song) {
 		if seen[s.key()] || len(out) >= limit {
 			return
+		}
+		for _, a := range splitArtists(s.Artist) {
+			if byArtist[a] >= perArtist {
+				return
+			}
+		}
+		for _, a := range splitArtists(s.Artist) {
+			byArtist[a]++
 		}
 		seen[s.key()] = true
 		out = append(out, s)
@@ -146,7 +169,7 @@ func Roam(mode string, limit int) []Song {
 			add(t.Song)
 		}
 	case "familiar":
-		for _, artist := range topArtists(prof, 3) {
+		for _, artist := range take(artistOrder(prof, lib.Recent, "familiar"), 4) {
 			for _, s := range searchForRoam(artist, 12) {
 				add(s)
 			}
@@ -154,11 +177,8 @@ func Roam(mode string, limit int) []Song {
 	case "discover":
 		// Sample from mid-tier artists: known enough to match taste, rare
 		// enough to still be fresh.
-		arts := topArtists(prof, 8)
-		if len(arts) > 3 {
-			arts = arts[3:]
-		}
-		for _, artist := range arts {
+		// "Adjacent but unexplored": recently heard, rarely played.
+		for _, artist := range take(artistOrder(prof, lib.Recent, "discover"), 6) {
 			for _, s := range searchForRoam(artist, 8) {
 				add(s)
 			}
@@ -170,8 +190,7 @@ func Roam(mode string, limit int) []Song {
 			}
 			add(t.Song)
 		}
-		arts := topArtists(prof, 4)
-		for _, artist := range arts {
+		for _, artist := range take(artistOrder(prof, lib.Recent, "mixed"), 6) {
 			for _, s := range searchForRoam(artist, 10) {
 				add(s)
 			}

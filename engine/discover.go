@@ -162,6 +162,24 @@ func AllTopLists(timeout time.Duration) []TopList {
 	return out
 }
 
+// orderSources puts the platforms the listener actually plays first, so the row
+// starts with what they are most likely to tap. Platforms with no history keep a
+// stable fallback order.
+func orderSources(perSource map[string][]Playlist, prof TasteProfile) []string {
+	names := make([]string, 0, len(perSource))
+	for name := range perSource {
+		names = append(names, name)
+	}
+	sort.SliceStable(names, func(i, j int) bool {
+		ci, cj := prof.Sources[names[i]], prof.Sources[names[j]]
+		if ci != cj {
+			return ci > cj
+		}
+		return names[i] < names[j]
+	})
+	return names
+}
+
 // HotSongs pulls the current hot chart from one platform.
 func HotSongs(source string, limit int) []Song {
 	if limit <= 0 || limit > 100 {

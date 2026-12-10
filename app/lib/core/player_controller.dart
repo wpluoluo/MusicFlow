@@ -10,6 +10,7 @@ import 'desktop_audio.dart';
 import 'audio_meter.dart';
 import 'engine_client.dart';
 import 'play_mode.dart';
+import 'playback_rules.dart';
 import 'models.dart';
 
 /// Owns playback. Resolving a track goes through the engine, which will fall
@@ -79,62 +80,15 @@ class PlayerController extends ChangeNotifier {
 
   /// Called once per track, when the audio reaches its end.
   ///
-  /// This is the only place that decides what happens next: the player is never
-  /// told to loop, so all four modes are expressed here and nowhere else.
+  /// Routes through [decideAdvance] like every other way of leaving a track, so
+  /// the automatic and manual paths cannot drift apart.
   Future<void> _onTrackCompleted() async {
     if (_queue.isEmpty) return;
-
-    // Rewind when stopping, otherwise pressing play afterwards resumes at the
-    // very end and completes again immediately, which looks like a dead button.
-    Future<void> stopAtStart() async {
-      await _player.pause();
-      await _player.seek(Duration.zero);
-      _completedFor = null;
-      notifyListeners();
-    }
-
     if (!autoNext) {
-      await stopAtStart();
+      await _stopAtStart();
       return;
     }
-
-    switch (_mode) {
-      case PlayMode.singleLoop:
-        await _player.seek(Duration.zero);
-        // Cleared so this track's next completion is handled again.
-        _completedFor = null;
-        unawaited(_player.play());
-        notifyListeners();
-        return;
-      case PlayMode.sequential:
-        if (_index >= _queue.length - 1) {
-          await stopAtStart();
-          return;
-        }
-        _index++;
-      case PlayMode.listLoop:
-        _index = (_index + 1) % _queue.length;
-      case PlayMode.shuffle:
-        if (_queue.length == 1) {
-          await _player.seek(Duration.zero);
-          _completedFor = null;
-          unawaited(_player.play());
-          notifyListeners();
-          return;
-        }
-        _index = _pickDifferentIndex();
-    }
-    await _loadCurrent(autoPlay: true);
-  }
-
-  /// A random index other than the current one.
-  ///
-  /// Replaces a "mod microseconds until different" loop: it could spin an
-  /// unbounded number of times and favoured low indexes.
-  int _pickDifferentIndex() {
-    if (_queue.length <= 1) return _index;
-    final offset = _random.nextInt(_queue.length - 1) + 1;
-    return (_index + offset) % _queue.length;
+    await _advance(manual: false);
   }
 
   final EngineClient _engine;
@@ -256,50 +210,69 @@ class PlayerController extends ChangeNotifier {
   /// Resolving a track is a network round trip. Without this, a second tap lands
   /// while the first is still resolving, two loads interleave and the index ends
   /// up ahead of whatever actually plays.
-  Future<void> next() async {
+  /// Manual skip. The destination comes from the same rule function the automatic
+  /// advance uses, so the two can never disagree.
+  Future<void> next() async => _advance(manual: true);
+
+  Future<void> previous() async {
     if (_queue.isEmpty || _advancing) return;
-    if (_queue.length == 1) {
-      // Nothing to advance to. Restart rather than going silent: pausing here made
-      // the button look broken on a one-song queue.
-      await _player.seek(Duration.zero);
-      if (!_player.playing) unawaited(_player.play());
-      notifyListeners();
-      return;
-    }
     _advancing = true;
     try {
-      switch (_mode) {
-        case PlayMode.shuffle:
-          _index = _pickDifferentIndex();
-        case PlayMode.sequential:
-          // Sequential wraps at the end: pressing next has to do something
-          // visible, or it reads as a dead button.
-          _index = (_index + 1) % _queue.length;
-        case PlayMode.listLoop:
-        case PlayMode.singleLoop:
-          _index = (_index + 1) % _queue.length;
+      final target = decidePrevious(index: _index, length: _queue.length);
+      if (target < 0) return;
+      if (target == _index) {
+        await _replayCurrent();
+        return;
       }
+      _index = target;
       await _loadCurrent(autoPlay: true);
     } finally {
       _advancing = false;
     }
   }
 
-  Future<void> previous() async {
+  /// Applies an advance decision. Guarded so a second tap cannot interleave with a
+  /// resolve that is still in flight.
+  Future<void> _advance({required bool manual}) async {
     if (_queue.isEmpty || _advancing) return;
-    if (_queue.length == 1) {
-      await _player.seek(Duration.zero);
-      if (!_player.playing) unawaited(_player.play());
-      notifyListeners();
-      return;
-    }
     _advancing = true;
     try {
-      _index = (_index - 1 + _queue.length) % _queue.length;
-      await _loadCurrent(autoPlay: true);
+      final decision = decideAdvance(
+        mode: _mode,
+        index: _index,
+        length: _queue.length,
+        manual: manual,
+        randomBelow: _random.nextInt,
+      );
+      switch (decision.action) {
+        case AdvanceAction.stop:
+          await _stopAtStart();
+        case AdvanceAction.restart:
+          await _replayCurrent();
+        case AdvanceAction.play:
+          _index = decision.index;
+          await _loadCurrent(autoPlay: true);
+      }
     } finally {
       _advancing = false;
     }
+  }
+
+  /// Rewinds and keeps playing. Used when there is nowhere else to go.
+  Future<void> _replayCurrent() async {
+    await _player.seek(Duration.zero);
+    _completedFor = null;
+    if (!_player.playing) unawaited(_player.play());
+    notifyListeners();
+  }
+
+  /// Rewinds and pauses. Leaving the position at the end made a later play press
+  /// complete instantly, which read as a broken button.
+  Future<void> _stopAtStart() async {
+    await _player.pause();
+    await _player.seek(Duration.zero);
+    _completedFor = null;
+    notifyListeners();
   }
 
   /// Retries the current track, used by the error strip in the player bar.

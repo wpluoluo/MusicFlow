@@ -1,3 +1,4 @@
+import 'dart:math' as math;
 import 'dart:async';
 import 'dart:io';
 
@@ -46,8 +47,9 @@ class PlayerController extends ChangeNotifier {
       // "completed" is a state, not an event: the stream keeps reporting it until
       // a new source is loaded. Handling it twice skipped a track each time, which
       // is what made the queue drift out of order after playing for a while.
-      final key = _current?.url ?? '';
-      if (key.isNotEmpty && key == _completedFor) return;
+      final key = _current?.url;
+      if (key == null || key.isEmpty) return;
+      if (key == _completedFor) return;
       _completedFor = key;
       _advancing = true;
       Future<void>.microtask(() async {
@@ -59,6 +61,8 @@ class PlayerController extends ChangeNotifier {
       });
     }));
   }
+
+  final math.Random _random = math.Random();
 
   bool _advancing = false;
 
@@ -73,21 +77,38 @@ class PlayerController extends ChangeNotifier {
   /// When true, played tracks are saved locally so they work offline.
   bool cacheOnPlay = true;
 
-  /// Called once when the audio reaches its end.
+  /// Called once per track, when the audio reaches its end.
+  ///
+  /// This is the only place that decides what happens next: the player is never
+  /// told to loop, so all four modes are expressed here and nowhere else.
   Future<void> _onTrackCompleted() async {
-    if (!autoNext) {
+    if (_queue.isEmpty) return;
+
+    // Rewind when stopping, otherwise pressing play afterwards resumes at the
+    // very end and completes again immediately, which looks like a dead button.
+    Future<void> stopAtStart() async {
       await _player.pause();
+      await _player.seek(Duration.zero);
+      _completedFor = null;
       notifyListeners();
+    }
+
+    if (!autoNext) {
+      await stopAtStart();
       return;
     }
+
     switch (_mode) {
       case PlayMode.singleLoop:
-        // just_audio already loops; nothing to do.
+        await _player.seek(Duration.zero);
+        // Cleared so this track's next completion is handled again.
+        _completedFor = null;
+        unawaited(_player.play());
+        notifyListeners();
         return;
       case PlayMode.sequential:
         if (_index >= _queue.length - 1) {
-          await _player.pause();
-          notifyListeners();
+          await stopAtStart();
           return;
         }
         _index++;
@@ -96,16 +117,24 @@ class PlayerController extends ChangeNotifier {
       case PlayMode.shuffle:
         if (_queue.length == 1) {
           await _player.seek(Duration.zero);
-          await _player.play();
+          _completedFor = null;
+          unawaited(_player.play());
+          notifyListeners();
           return;
         }
-        var n = _index;
-        while (n == _index) {
-          n = DateTime.now().microsecondsSinceEpoch % _queue.length;
-        }
-        _index = n;
+        _index = _pickDifferentIndex();
     }
     await _loadCurrent(autoPlay: true);
+  }
+
+  /// A random index other than the current one.
+  ///
+  /// Replaces a "mod microseconds until different" loop: it could spin an
+  /// unbounded number of times and favoured low indexes.
+  int _pickDifferentIndex() {
+    if (_queue.length <= 1) return _index;
+    final offset = _random.nextInt(_queue.length - 1) + 1;
+    return (_index + offset) % _queue.length;
   }
 
   final EngineClient _engine;
@@ -241,11 +270,7 @@ class PlayerController extends ChangeNotifier {
     try {
       switch (_mode) {
         case PlayMode.shuffle:
-          var n = _index;
-          while (n == _index) {
-            n = DateTime.now().microsecondsSinceEpoch % _queue.length;
-          }
-          _index = n;
+          _index = _pickDifferentIndex();
         case PlayMode.sequential:
           // Sequential wraps at the end: pressing next has to do something
           // visible, or it reads as a dead button.
@@ -366,16 +391,15 @@ class PlayerController extends ChangeNotifier {
   /// Kept for call sites that just want to advance the mode.
   void cycleLoop() => cycleMode();
 
+  /// The player is always told not to loop.
+  ///
+  /// Our queue is one source at a time, so LoopMode.all degenerates into
+  /// LoopMode.one: the player replays the current track while the completion
+  /// handler advances the index. Two mechanisms deciding the same thing is what
+  /// made playback drift after a few tracks. Looping is handled below, in one
+  /// place, for all four modes.
   void _applyMode() {
-    switch (_mode) {
-      case PlayMode.singleLoop:
-        _player.setLoopMode(LoopMode.one);
-      case PlayMode.listLoop:
-        _player.setLoopMode(LoopMode.all);
-      case PlayMode.sequential:
-      case PlayMode.shuffle:
-        _player.setLoopMode(LoopMode.off);
-    }
+    _player.setLoopMode(LoopMode.off);
   }
 
   /// Exposes live position so the UI (and diagnostics) can confirm audio is

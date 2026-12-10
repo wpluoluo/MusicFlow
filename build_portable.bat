@@ -17,7 +17,7 @@ popd
 
 echo === flutter release ===
 cd /d F:\MusicFlow\app
-"%FLUTTER%" build windows --release
+call "%FLUTTER%" build windows --release
 if errorlevel 1 (echo flutter build failed & exit /b 1)
 
 echo === packaging portable folder ===

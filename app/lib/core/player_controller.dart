@@ -49,14 +49,9 @@ class PlayerController extends ChangeNotifier {
       if (key == null || key.isEmpty) return;
       if (key == _completedFor) return;
       _completedFor = key;
-      _advancing = true;
-      Future<void>.microtask(() async {
-        try {
-          await _onTrackCompleted();
-        } finally {
-          _advancing = false;
-        }
-      });
+      // No in-flight flag here: _advance() takes it. Setting it before calling in
+      // made the guard in _advance() reject the very call it was protecting.
+      Future<void>.microtask(_onTrackCompleted);
     }));
   }
 

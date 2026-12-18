@@ -10,6 +10,25 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import 'package:musicflow_app/core/update_service.dart';
 
+/// Serves the release API normally, then lets the asset download stall with no
+/// bytes and no error, like a connection that dies mid-transfer.
+class _StallingClient extends http.BaseClient {
+  _StallingClient(this.releaseBody);
+
+  final String releaseBody;
+
+  @override
+  Future<http.StreamedResponse> send(http.BaseRequest request) async {
+    if (request.url.toString() == updateApiUrl) {
+      final bytes = utf8.encode(releaseBody);
+      return http.StreamedResponse(Stream.value(bytes), 200,
+          contentLength: bytes.length);
+    }
+    final stalled = StreamController<List<int>>();
+    return http.StreamedResponse(stalled.stream, 200, contentLength: 4096);
+  }
+}
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
@@ -241,6 +260,22 @@ void main() {
     await svc.check(manual: true);
     expect(svc.status, UpdateStatus.failed);
     expect(svc.error, '无法连接 GitHub，请检查网络后重试');
+    svc.dispose();
+  });
+
+  test('a stalled download gives up instead of hanging forever', () async {
+    final svc = UpdateService(
+      client: _StallingClient(jsonEncode(release(tag: 'v1.2.0'))),
+      currentVersion: '1.0.0',
+      target: UpdateTarget.android,
+      updatesDir: () async => dir,
+      downloadStallTimeout: const Duration(milliseconds: 150),
+    );
+    await svc.check();
+    expect(svc.status, UpdateStatus.failed);
+    expect(svc.error, contains('下载超时'));
+    expect(svc.readyPath, isNull);
+    expect(dir.listSync(), isEmpty); // partial file cleaned up
     svc.dispose();
   });
 

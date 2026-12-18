@@ -133,6 +133,7 @@ class UpdateService extends ChangeNotifier {
     Future<Directory> Function()? updatesDir,
     this.checkInterval = const Duration(hours: 6),
     this.firstCheckDelay = const Duration(seconds: 8),
+    this.downloadStallTimeout = const Duration(seconds: 30),
   })  : _client = client ?? http.Client(),
         _ownsClient = client == null,
         _target = target ?? _defaultTarget(),
@@ -148,6 +149,11 @@ class UpdateService extends ChangeNotifier {
   final Future<Directory> Function() _updatesDir;
   final Duration checkInterval;
   final Duration firstCheckDelay;
+
+  /// How long a download may go without receiving any bytes before it is
+  /// abandoned. The stream used to wait forever, so a connection that stalled
+  /// mid-transfer left the UI on "正在下载" with a frozen percentage.
+  final Duration downloadStallTimeout;
 
   UpdateStatus _status = UpdateStatus.idle;
   UpdateInfo? _info;
@@ -367,7 +373,7 @@ class UpdateService extends ChangeNotifier {
     try {
       final req = http.Request('GET', Uri.parse(info.url));
       req.headers['User-Agent'] = 'MusicFlow-Updater';
-      final resp = await _client.send(req).timeout(const Duration(seconds: 20));
+      final resp = await _client.send(req).timeout(const Duration(seconds: 30));
       if (resp.statusCode != 200) {
         throw HttpException('下载失败（HTTP ${resp.statusCode}）');
       }
@@ -382,7 +388,7 @@ class UpdateService extends ChangeNotifier {
       }
       var received = 0;
       sink = part.openWrite();
-      await for (final chunk in resp.stream) {
+      await for (final chunk in resp.stream.timeout(downloadStallTimeout)) {
         sink.add(chunk);
         hasher?.add(chunk);
         received += chunk.length;
@@ -413,7 +419,14 @@ class UpdateService extends ChangeNotifier {
       _status = UpdateStatus.ready;
       _notify();
     } catch (e) {
-      _error = _friendlyError(e);
+      // Close the sink before deleting: Windows refuses to remove a file that
+      // still has an open handle, so the .part file was left behind whenever
+      // the failure happened mid-stream.
+      try {
+        await sink?.close();
+      } catch (_) {}
+      sink = null;
+      _error = e is TimeoutException ? '下载超时，请检查网络后重试' : _friendlyError(e);
       _status = UpdateStatus.failed;
       _notify();
       try {

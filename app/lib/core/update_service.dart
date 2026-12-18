@@ -208,20 +208,7 @@ class UpdateService extends ChangeNotifier {
       _notify();
     }
     try {
-      final req = http.Request('GET', Uri.parse(updateApiUrl));
-      req.headers['Accept'] = 'application/vnd.github+json';
-      req.headers['User-Agent'] = 'MusicFlow-Updater';
-      final resp = await _client.send(req).timeout(const Duration(seconds: 10));
-      if (resp.statusCode == 404) {
-        throw const HttpException('GitHub 上还没有已发布的版本');
-      }
-      if (resp.statusCode == 403) {
-        throw const HttpException('GitHub 访问受限，请稍后再试');
-      }
-      if (resp.statusCode != 200) {
-        throw HttpException('GitHub 返回 HTTP ${resp.statusCode}');
-      }
-      final raw = jsonDecode(await resp.stream.bytesToString());
+      final raw = jsonDecode(await _fetchLatestJson());
       final release =
           raw is Map<String, dynamic> ? parseGitHubRelease(raw, _target) : null;
       if (release == null || compareVersions(release.version, current) <= 0) {
@@ -246,16 +233,76 @@ class UpdateService extends ChangeNotifier {
     } catch (e) {
       if (manual) {
         _status = UpdateStatus.failed;
-        var text = e.toString();
-        for (final p in ['HttpException: ', 'FormatException: ']) {
-          if (text.startsWith(p)) text = text.substring(p.length);
-        }
-        _error = text;
+        _error = _friendlyError(e);
         _notify();
       }
     } finally {
       _checking = false;
     }
+  }
+
+  /// Fetches the `releases/latest` body, retrying once when the connection is
+  /// dropped mid-flight.
+  ///
+  /// GitHub's handshake is regularly cut short from some networks: a measured
+  /// first attempt died after 13 s and the next one answered in 2 s. One
+  /// retry turns that from a failed check into a short wait. HTTP error
+  /// answers (403/404/5xx) are answers, not drops, and are not retried.
+  Future<String> _fetchLatestJson() async {
+    Object? last;
+    for (var attempt = 0; attempt < 2; attempt++) {
+      try {
+        final req = http.Request('GET', Uri.parse(updateApiUrl));
+        req.headers['Accept'] = 'application/vnd.github+json';
+        req.headers['User-Agent'] = 'MusicFlow-Updater';
+        // 10 seconds was routinely hit on a slow route and surfaced as a raw
+        // TimeoutException in Settings.
+        final resp =
+            await _client.send(req).timeout(const Duration(seconds: 20));
+        if (resp.statusCode == 404) {
+          throw const HttpException('GitHub 上还没有已发布的版本');
+        }
+        if (resp.statusCode == 403) {
+          throw const HttpException('GitHub 访问受限，请稍后再试');
+        }
+        if (resp.statusCode != 200) {
+          throw HttpException('GitHub 返回 HTTP ${resp.statusCode}');
+        }
+        return await resp.stream
+            .bytesToString()
+            .timeout(const Duration(seconds: 20));
+      } on HttpException {
+        rethrow;
+      } on TimeoutException catch (e) {
+        last = e;
+      } on http.ClientException catch (e) {
+        last = e;
+      } on IOException catch (e) {
+        last = e;
+      }
+      if (attempt == 0) {
+        await Future<void>.delayed(const Duration(milliseconds: 700));
+      }
+    }
+    throw last!;
+  }
+
+  /// Turns the exceptions a failed check throws into a sentence a user can act
+  /// on. The raw text ("TimeoutException after 0:00:10.000000: Future not
+  /// completed") was shown verbatim in Settings.
+  String _friendlyError(Object e) {
+    if (e is HttpException) {
+      return e.message.trim().isEmpty ? '请求失败' : e.message.trim();
+    }
+    if (e is TimeoutException) return '连接 GitHub 超时，请检查网络后重试';
+    if (e is IOException || e is http.ClientException) {
+      // SocketException, HandshakeException, TlsException and friends.
+      return '无法连接 GitHub，请检查网络后重试';
+    }
+    var text = e.toString();
+    const prefix = 'FormatException: ';
+    if (text.startsWith(prefix)) text = text.substring(prefix.length);
+    return text;
   }
 
   /// Hides the prompt for this version until a newer one is published.
@@ -366,7 +413,7 @@ class UpdateService extends ChangeNotifier {
       _status = UpdateStatus.ready;
       _notify();
     } catch (e) {
-      _error = e.toString();
+      _error = _friendlyError(e);
       _status = UpdateStatus.failed;
       _notify();
       try {

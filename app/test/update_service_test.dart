@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -199,6 +200,47 @@ void main() {
     expect(again.status, UpdateStatus.ready);
     expect(again.showPrompt, isFalse);
     again.dispose();
+    svc.dispose();
+  });
+
+  test('a timed-out manual check explains itself', () async {
+    final client = MockClient((req) async {
+      throw TimeoutException('Future not completed');
+    });
+    final svc = build(client, '1.0.0');
+    await svc.check(manual: true);
+    expect(svc.status, UpdateStatus.failed);
+    expect(svc.error, contains('超时'));
+    expect(svc.error, isNot(contains('TimeoutException')));
+    svc.dispose();
+  });
+
+  test('a transient connection drop is retried once', () async {
+    var calls = 0;
+    final client = MockClient((req) async {
+      if (req.url.toString() == updateApiUrl) {
+        calls++;
+        if (calls == 1) throw SocketException('connection reset');
+        return api(release(tag: 'v1.0.0'));
+      }
+      return http.Response('', 404);
+    });
+    final svc = build(client, '1.0.0');
+    await svc.check(manual: true);
+    expect(calls, 2);
+    expect(svc.status, UpdateStatus.upToDate);
+    expect(svc.error, isNull);
+    svc.dispose();
+  });
+
+  test('a dropped TLS handshake shows a readable message', () async {
+    final client = MockClient((req) async {
+      throw HandshakeException('Connection terminated during handshake');
+    });
+    final svc = build(client, '1.0.0');
+    await svc.check(manual: true);
+    expect(svc.status, UpdateStatus.failed);
+    expect(svc.error, '无法连接 GitHub，请检查网络后重试');
     svc.dispose();
   });
 

@@ -23,6 +23,7 @@ app/android/app/debug/
 app/android/app/profile/
 app/android/app/release/
 app/android/key.properties
+keys/
 *.jks
 *.keystore
 

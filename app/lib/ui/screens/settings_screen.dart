@@ -5,13 +5,16 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 
+import '../../core/backup_store.dart';
 import '../../core/engine_client.dart';
 import '../../core/player_controller.dart';
 import '../../core/desktop_nav.dart';
 import '../../core/library_store.dart';
 import '../../core/settings_store.dart';
 import '../../core/theme_store.dart';
+import '../../core/update_service.dart';
 import '../responsive.dart';
+import '../widgets/update_banner.dart';
 import 'equalizer_screen.dart';
 import 'theme_screen.dart';
 
@@ -79,7 +82,12 @@ class _SettingsScreenState extends State<SettingsScreen> {
         'library': jsonDecode(libraryJson),
         'preferences': _preferences(settings, theme),
       });
-      final path = await engine.saveBackup(bundle);
+      // Android writes to the public Downloads folder so the file survives an
+      // uninstall and is reachable from a file manager; desktop keeps the
+      // engine's folder beside the app's data.
+      final path = await BackupStore()
+              .save(backupFileName(DateTime.now()), bundle) ??
+          await engine.saveBackup(bundle);
       _toast(path == null ? '导出失败' : '已导出到\n$path');
     } catch (e) {
       _toast('导出失败：$e');
@@ -90,24 +98,43 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
   Future<void> _importBackup() async {
     setState(() => _busy = true);
+    final store = BackupStore();
     List<Map<String, dynamic>> backups = const [];
     try {
-      backups = await context.read<EngineClient>().listBackups();
+      final engine = context.read<EngineClient>();
+      final private = await engine.listBackups();
+      final public = await store.list();
+      backups = [
+        ...public,
+        ...private.map((b) => {...b, 'source': 'app'}),
+      ]..sort((a, b) =>
+          ((b['at'] as num?) ?? 0).compareTo((a['at'] as num?) ?? 0));
     } catch (e) {
       _toast('读取备份列表失败：$e');
     } finally {
       if (mounted) setState(() => _busy = false);
     }
     if (!mounted) return;
-    if (backups.isEmpty) {
+    if (backups.isEmpty && !store.supported) {
       _toast('还没有备份文件，请先在另一台设备导出并放到备份目录');
       return;
     }
-    final picked = await showDialog<Map<String, dynamic>>(
+    final picked = await showDialog<Object>(
       context: context,
       builder: (ctx) => SimpleDialog(
         title: const Text('选择要导入的备份', style: TextStyle(fontSize: 15)),
         children: [
+          // Any backup the user copied from a computer or NAS, wherever it is.
+          if (store.supported)
+            SimpleDialogOption(
+              onPressed: () => Navigator.of(ctx).pop('pick'),
+              child: const Row(children: [
+                Icon(Icons.folder_open_rounded, size: 18),
+                SizedBox(width: 8),
+                Expanded(
+                    child: Text('从文件选择…', style: TextStyle(fontSize: 13))),
+              ]),
+            ),
           for (final b in backups)
             SimpleDialogOption(
               onPressed: () => Navigator.of(ctx).pop(b),
@@ -117,7 +144,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   Text((b['name'] ?? '').toString(),
                       style: const TextStyle(fontSize: 13)),
                   Text(
-                      '${((b['bytes'] as num?) ?? 0) ~/ 1024} KB',
+                      '${((b['bytes'] as num?) ?? 0) ~/ 1024} KB'
+                      '${b['source'] == 'public' ? ' · 下载目录' : ''}',
                       style: const TextStyle(fontSize: 11)),
                 ],
               ),
@@ -130,7 +158,20 @@ class _SettingsScreenState extends State<SettingsScreen> {
     setState(() => _busy = true);
     try {
       final engine = context.read<EngineClient>();
-      final raw = await engine.readBackup((picked['path'] ?? '').toString());
+      String? raw;
+      if (picked == 'pick') {
+        raw = await store.pick();
+        if (raw == null) return;
+      } else if (picked is Map) {
+        final b = Map<String, dynamic>.from(picked);
+        raw = b['source'] == 'public'
+            ? await store.read((b['uri'] ?? '').toString())
+            : await engine.readBackup((b['path'] ?? '').toString());
+      }
+      if (raw == null) {
+        _toast('读取备份失败');
+        return;
+      }
       final decoded = jsonDecode(raw) as Map<String, dynamic>;
       // v2 bundles wrap the library; bare Library files are still accepted.
       final libraryPart =
@@ -182,6 +223,23 @@ class _SettingsScreenState extends State<SettingsScreen> {
     }
   }
 
+  String _updateSubtitle(UpdateService u) {
+    switch (u.status) {
+      case UpdateStatus.checking:
+        return '正在检查更新…';
+      case UpdateStatus.downloading:
+        return '正在下载 v${u.info?.version ?? ''} ${(u.progress * 100).round()}%';
+      case UpdateStatus.ready:
+        return 'v${u.info?.version ?? ''} 已下载，点击立即更新';
+      case UpdateStatus.upToDate:
+        return '已是最新版本 v${u.currentVersion}';
+      case UpdateStatus.failed:
+        return '检查失败：${u.error ?? '网络不可用'}，点击重试';
+      case UpdateStatus.idle:
+        return '当前版本 v${u.currentVersion}';
+    }
+  }
+
   /// Clears every cache layer: the engine's lookup caches and the on-disk image
   /// cache Flutter keeps for network covers.
   Future<void> _clearCache() async {
@@ -210,6 +268,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
   Widget build(BuildContext context) {
     final settings = context.watch<SettingsStore>();
     final player = context.watch<PlayerController>();
+    final updates = maybeUpdateService(context);
 
     final body = ListView(
         padding: const EdgeInsets.only(bottom: 32),
@@ -365,11 +424,35 @@ class _SettingsScreenState extends State<SettingsScreen> {
             onTap: _busy ? null : _clearCache,
           ),
           _group('关于'),
+          if (updates != null)
+            ListTile(
+              leading: const Icon(Icons.system_update_rounded, size: 22),
+              title: const Text('检查更新', style: TextStyle(fontSize: 14.5)),
+              subtitle: Text(_updateSubtitle(updates),
+                  style: const TextStyle(fontSize: 12)),
+              trailing: updates.status == UpdateStatus.ready
+                  ? TextButton(
+                      onPressed: () => installUpdate(context, updates),
+                      child: const Text('立即更新', style: TextStyle(fontSize: 13)),
+                    )
+                  : updates.status == UpdateStatus.checking ||
+                          updates.status == UpdateStatus.downloading
+                      ? const SizedBox(
+                          width: 16,
+                          height: 16,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                      : const Icon(Icons.refresh_rounded, size: 20),
+              onTap: updates.status == UpdateStatus.ready
+                  ? () => installUpdate(context, updates)
+                  : () => updates.check(manual: true),
+            ),
           ListTile(
             leading: const Icon(Icons.info_outline_rounded, size: 22),
             title: const Text('MusicFlow', style: TextStyle(fontSize: 14.5)),
-            subtitle: const Text('五源聚合播放器 · AGPL-3.0',
-                style: TextStyle(fontSize: 12)),
+            subtitle: Text(
+                '五源聚合播放器 · AGPL-3.0${updates == null ? '' : ' · v${updates.currentVersion}'}',
+                style: const TextStyle(fontSize: 12)),
           ),
           // The licence and its disclaimer belong in the app, not only in the
           // repository: someone who installs a build never sees the repo.

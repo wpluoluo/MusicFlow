@@ -17,9 +17,9 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"net"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -29,6 +29,11 @@ import (
 //go:embed payload.zip
 var payload []byte
 
+// version is the release version of this build, injected with -ldflags
+// "-X main.version=1.2.0" when publishing. The Flutter side reads it from
+// MUSICFLOW_APP_VERSION to compare against GitHub Releases.
+var version = "1.0.0"
+
 // payloadHash names the cache folder, so an updated build unpacks fresh instead
 // of reusing files from an older version.
 var payloadHash = func() string {
@@ -37,6 +42,14 @@ var payloadHash = func() string {
 }()
 
 func main() {
+	// Update helper mode: wait for the running launcher to exit, swap this
+	// downloaded build into place, then start it again.
+	if len(os.Args) >= 3 && os.Args[1] == "--apply-update" {
+		if err := applyUpdate(os.Args[2]); err != nil {
+			fatal("更新失败", err)
+		}
+		return
+	}
 	exe, err := os.Executable()
 	if err != nil {
 		fatal("无法定位程序位置", err)
@@ -70,20 +83,28 @@ func main() {
 	// Letting the Flutter side do this meant a failed start surfaced only as a
 	// generic connection error with no hint about the cause.
 	engineExe := filepath.Join(runtimeDir, "musicflow-engine.exe")
+	// The port is chosen once here and passed to both sides: an engine left by
+	// an older build has to be replaced, and if some unrelated application owns
+	// the default port the app moves instead of fighting over it.
+	port := prepareEnginePort(engineExe)
 	engineEnv := append(os.Environ(),
 		"MUSICFLOW_LIBRARY="+filepath.Join(data, "library.json"),
 		"MUSICFLOW_DOWNLOAD_DIR="+filepath.Join(data, "downloads"),
 		"MUSICFLOW_BACKUP_DIR="+filepath.Join(data, "backups"),
+		"MUSICFLOW_PORT="+strconv.Itoa(port),
 	)
 	if _, statErr := os.Stat(engineExe); statErr == nil {
-		if err := startEngine(engineExe, runtimeDir, engineEnv); err != nil {
+		if err := startEngine(engineExe, runtimeDir, engineEnv, port); err != nil {
 			fatal("引擎启动失败", err)
 		}
 	}
 
 	cmd := exec.Command(appExe)
 	cmd.Dir = runtimeDir
-	cmd.Env = engineEnv
+	cmd.Env = append(engineEnv,
+		"MUSICFLOW_LAUNCHER="+exe,
+		"MUSICFLOW_APP_VERSION="+version,
+	)
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	if rerr := cmd.Run(); rerr != nil {
@@ -94,45 +115,66 @@ func main() {
 	}
 }
 
-// startEngine launches the engine and waits until it answers on /health.
+// applyUpdate replaces the launcher at target with this downloaded build.
 //
-// Returns an error describing what went wrong instead of letting the UI show a
-// bare "connection refused" with no context.
-func startEngine(exe, dir string, env []string) error {
-	// Nothing to do if an instance is already serving this port.
-	if engineHealthy() {
+// Windows keeps a running executable locked, so it polls until the old
+// launcher exits, moves it aside, copies itself in, and restarts it. The
+// user's musicflow-data folder beside the launcher is never touched.
+func applyUpdate(target string) error {
+	self, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	absSelf, serr := filepath.Abs(self)
+	absTarget, terr := filepath.Abs(target)
+	if serr == nil && terr == nil && strings.EqualFold(absSelf, absTarget) {
 		return nil
 	}
-	cmd := exec.Command(exe)
-	cmd.Dir = dir
-	cmd.Env = env
-	// The engine is a background service; it must not open a console window.
-	hideWindow(cmd)
-	if err := cmd.Start(); err != nil {
-		return fmt.Errorf("无法启动 %s: %w", filepath.Base(exe), err)
-	}
-	// Detach: the engine must outlive this launcher process, which exits when
-	// the user closes the window.
-	_ = cmd.Process.Release()
-
-	deadline := time.Now().Add(20 * time.Second)
-	for time.Now().Before(deadline) {
-		if engineHealthy() {
-			return nil
+	old := target + ".old"
+	_ = os.Remove(old)
+	renamed := false
+	for i := 0; i < 150; i++ {
+		if rerr := os.Rename(target, old); rerr == nil {
+			renamed = true
+			break
 		}
 		time.Sleep(200 * time.Millisecond)
 	}
-	return fmt.Errorf("等了 20 秒引擎仍未就绪，端口可能被占用或程序被拦截")
+	if !renamed {
+		return fmt.Errorf("无法替换正在运行的旧版本")
+	}
+	tmp := target + ".new"
+	_ = os.Remove(tmp)
+	if cerr := copyFile(self, tmp); cerr != nil {
+		_ = os.Rename(old, target)
+		return cerr
+	}
+	if rerr := os.Rename(tmp, target); rerr != nil {
+		_ = os.Remove(tmp)
+		_ = os.Rename(old, target)
+		return rerr
+	}
+	_ = os.Remove(old)
+	cmd := exec.Command(target)
+	cmd.Dir = filepath.Dir(target)
+	return cmd.Start()
 }
 
-// engineHealthy reports whether the engine answers on the loopback port.
-func engineHealthy() bool {
-	conn, err := net.DialTimeout("tcp", "127.0.0.1:7788", 500*time.Millisecond)
+func copyFile(src, dst string) error {
+	in, err := os.Open(src)
 	if err != nil {
-		return false
+		return err
 	}
-	_ = conn.Close()
-	return true
+	defer in.Close()
+	out, err := os.Create(dst)
+	if err != nil {
+		return err
+	}
+	if _, cerr := io.Copy(out, in); cerr != nil {
+		out.Close()
+		return cerr
+	}
+	return out.Close()
 }
 
 // adoptLegacyData copies a library written by an earlier build that stored data

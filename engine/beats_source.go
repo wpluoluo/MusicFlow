@@ -46,13 +46,20 @@ func resolveDecodable(s Song) (string, bool) {
 			ID: s.ID, Name: s.Name, Artist: s.Artist,
 			Album: s.Album, Duration: s.Duration, Source: name,
 		}
-		if name != s.Source || mc.ID == "" {
+		if name != ownerOf(s) || mc.ID == "" {
 			// Different platform: the id means nothing there, so look it up.
+			// Compared against the owner, not Source: Source is a comma-joined
+			// list on merged rows, so this was always true and every candidate
+			// searched again.
 			list, err := sr.search(keyword)
 			if err != nil || len(list) == 0 {
 				continue
 			}
-			mc = pickBest(list, s)
+			best := pickBest(list, s)
+			if !plausibleMatch(best, s) {
+				continue
+			}
+			mc = best
 			mc.Source = name
 		}
 		u, err := sr.dl(&mc)

@@ -1,8 +1,25 @@
 package com.musicflow.musicflow_app
 
+import android.app.Activity
+import android.app.PendingIntent
+import android.content.BroadcastReceiver
+import android.content.ContentUris
+import android.content.ContentValues
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageInstaller
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Build
+import android.os.Environment
+import android.os.Process as AndroidProcess
+import android.provider.MediaStore
+import android.system.Os
 import com.ryanheise.audioservice.AudioServiceActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
+import java.io.ByteArrayOutputStream
+import java.io.File
 
 /// Extends AudioServiceActivity, not FlutterActivity.
 ///
@@ -10,6 +27,15 @@ import io.flutter.plugin.common.MethodChannel
 /// controls; a plain FlutterActivity leaves it without an engine and the
 /// session fails to start, so no metadata ever reaches a car head unit.
 class MainActivity : AudioServiceActivity() {
+    /// Result of a file picker still waiting for the user to choose a file.
+    private var pendingPick: MethodChannel.Result? = null
+
+    companion object {
+        private const val PICK_BACKUP_REQUEST = 0x4D46
+        private const val BACKUP_FOLDER = "MusicFlow"
+        private const val MAX_BACKUP_BYTES = 16 * 1024 * 1024
+    }
+
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
         // The bundled Go engine ships as libmusicflow_engine.so so it can live
@@ -18,8 +44,310 @@ class MainActivity : AudioServiceActivity() {
             .setMethodCallHandler { call, result ->
                 when (call.method) {
                     "nativeLibraryDir" -> result.success(applicationInfo.nativeLibraryDir)
+                    // An engine left by an earlier install keeps serving the old
+                    // code on the default port. Older builds do not report a pid
+                    // in /health, so Dart asks us to reap any of our own
+                    // processes running the engine library before it starts the
+                    // bundled one. Returns how many were killed.
+                    "killEngines" -> result.success(killEngines())
+                    // App-private storage dies with the app on uninstall, so
+                    // exported backups go to the public Downloads/MusicFlow
+                    // folder where a file manager and the next install can
+                    // still reach them.
+                    "saveBackupFile" -> {
+                        val name = call.argument<String>("name") ?: ""
+                        val content = call.argument<String>("content")
+                        result.success(
+                            if (name.isNotEmpty() && content != null) {
+                                saveBackupFile(name, content)
+                            } else null
+                        )
+                    }
+                    "listBackupFiles" -> result.success(listBackupFiles())
+                    "readBackupFile" -> {
+                        val uri = call.argument<String>("uri") ?: ""
+                        result.success(readBackupFile(uri))
+                    }
+                    // Backup files copied in from another device or a NAS can
+                    // live anywhere, so let the system picker reach them.
+                    "pickBackupFile" -> pickBackupFile(result)
+                    // Version of the installed package, for update checks.
+                    "appVersion" -> result.success(appVersion())
+                    // Hands a downloaded APK to the system installer as an
+                    // update of this package: same signing key, data kept.
+                    "installApk" -> {
+                        val path = call.argument<String>("path") ?: ""
+                        result.success(installApk(path))
+                    }
                     else -> result.notImplemented()
                 }
             }
     }
+
+    private fun appVersion(): Map<String, Any> {
+        return try {
+            val info = packageManager.getPackageInfo(packageName, 0)
+            @Suppress("DEPRECATION")
+            val code = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                info.longVersionCode
+            } else {
+                info.versionCode.toLong()
+            }
+            mapOf("version" to (info.versionName ?: ""), "code" to code)
+        } catch (_: Exception) {
+            emptyMap()
+        }
+    }
+
+    /// Starts a PackageInstaller session for the APK at [path].
+    ///
+    /// Returns "started" when the system installer UI is coming up,
+    /// "permission" after sending the user to the unknown-sources settings,
+    /// or an error tag.
+    private fun installApk(path: String): String {
+        val file = File(path)
+        if (!file.isFile) return "missing"
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+            !packageManager.canRequestPackageInstalls()) {
+            try {
+                val intent = Intent(
+                    android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                    Uri.parse("package:$packageName")).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                startActivity(intent)
+            } catch (_: Exception) {
+            }
+            return "permission"
+        }
+        return try {
+            val installer = packageManager.packageInstaller
+            val params = PackageInstaller.SessionParams(
+                PackageInstaller.SessionParams.MODE_FULL_INSTALL)
+            params.setSize(file.length())
+            val sessionId = installer.createSession(params)
+            installer.openSession(sessionId).use { session ->
+                session.openWrite("base.apk", 0, file.length()).use { out ->
+                    file.inputStream().use { it.copyTo(out) }
+                    session.fsync(out)
+                }
+                val intent = Intent(this, InstallResultReceiver::class.java)
+                val flags = PendingIntent.FLAG_UPDATE_CURRENT or
+                    (if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S)
+                        PendingIntent.FLAG_MUTABLE else 0)
+                val pending = PendingIntent.getBroadcast(this, sessionId, intent, flags)
+                session.commit(pending.intentSender)
+            }
+            "started"
+        } catch (e: Exception) {
+            "error:${e.message ?: e.javaClass.simpleName}"
+        }
+    }
+
+    private fun killEngines(): Int {
+        val myUid = AndroidProcess.myUid()
+        val myPid = AndroidProcess.myPid()
+        var killed = 0
+        val entries = try {
+            File("/proc").list() ?: return 0
+        } catch (_: Exception) {
+            return 0
+        }
+        for (name in entries) {
+            val pid = name.toIntOrNull() ?: continue
+            if (pid <= 0 || pid == myPid) continue
+            try {
+                // Only our own uid's processes: another app's engine (or the
+                // system's) is not ours to stop.
+                if (Os.stat("/proc/$pid").st_uid != myUid) continue
+                val cmd = String(File("/proc/$pid/cmdline").readBytes(), Charsets.UTF_8)
+                if (!cmd.contains("libmusicflow_engine.so")) continue
+                AndroidProcess.killProcess(pid)
+                killed++
+            } catch (_: Exception) {
+            }
+        }
+        return killed
+    }
+
+    /// Writes [content] to Downloads/MusicFlow/[name], returning a path the
+    /// user can recognise, or null when the platform refuses the write.
+    private fun saveBackupFile(name: String, content: String): String? {
+        val bytes = content.toByteArray(Charsets.UTF_8)
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val values = ContentValues().apply {
+                    put(MediaStore.Downloads.DISPLAY_NAME, name)
+                    put(MediaStore.Downloads.MIME_TYPE, "application/json")
+                    put(MediaStore.Downloads.RELATIVE_PATH,
+                        "${Environment.DIRECTORY_DOWNLOADS}/$BACKUP_FOLDER")
+                    put(MediaStore.Downloads.IS_PENDING, 1)
+                }
+                val resolver = contentResolver
+                val uri = resolver.insert(
+                    MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: return null
+                try {
+                    val out = resolver.openOutputStream(uri) ?: return null
+                    out.use { it.write(bytes) }
+                    values.clear()
+                    values.put(MediaStore.Downloads.IS_PENDING, 0)
+                    resolver.update(uri, values, null, null)
+                } catch (e: Exception) {
+                    resolver.delete(uri, null, null)
+                    throw e
+                }
+                "${Environment.DIRECTORY_DOWNLOADS}/$BACKUP_FOLDER/$name"
+            } else {
+                if (checkSelfPermission(android.Manifest.permission.WRITE_EXTERNAL_STORAGE)
+                    != PackageManager.PERMISSION_GRANTED) return null
+                @Suppress("DEPRECATION")
+                val dir = File(
+                    Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
+                    BACKUP_FOLDER)
+                if (!dir.exists() && !dir.mkdirs()) return null
+                val file = File(dir, name)
+                file.writeBytes(bytes)
+                "${Environment.DIRECTORY_DOWNLOADS}/$BACKUP_FOLDER/$name"
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    /// Backups this app wrote to the public Downloads folder, newest first.
+    private fun listBackupFiles(): List<Map<String, Any>> {
+        val out = ArrayList<Map<String, Any>>()
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val projection = arrayOf(
+                    MediaStore.Downloads._ID,
+                    MediaStore.Downloads.DISPLAY_NAME,
+                    MediaStore.Downloads.SIZE,
+                    MediaStore.Downloads.DATE_MODIFIED)
+                val selection = "${MediaStore.Downloads.RELATIVE_PATH} LIKE ? AND " +
+                    "${MediaStore.Downloads.DISPLAY_NAME} LIKE ?"
+                val args = arrayOf(
+                    "${Environment.DIRECTORY_DOWNLOADS}/$BACKUP_FOLDER%",
+                    "musicflow-backup-%")
+                contentResolver.query(
+                    MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                    projection,
+                    selection,
+                    args,
+                    "${MediaStore.Downloads.DATE_MODIFIED} DESC")?.use { c ->
+                    val idCol = c.getColumnIndexOrThrow(MediaStore.Downloads._ID)
+                    val nameCol = c.getColumnIndexOrThrow(MediaStore.Downloads.DISPLAY_NAME)
+                    val sizeCol = c.getColumnIndexOrThrow(MediaStore.Downloads.SIZE)
+                    val dateCol = c.getColumnIndexOrThrow(MediaStore.Downloads.DATE_MODIFIED)
+                    while (c.moveToNext()) {
+                        val id = c.getLong(idCol)
+                        val name = c.getString(nameCol) ?: continue
+                        if (!name.endsWith(".json")) continue
+                        val uri = ContentUris.withAppendedId(
+                            MediaStore.Downloads.EXTERNAL_CONTENT_URI, id)
+                        out.add(mapOf(
+                            "uri" to uri.toString(),
+                            "name" to name,
+                            "bytes" to c.getLong(sizeCol),
+                            "at" to c.getLong(dateCol) * 1000L))
+                    }
+                }
+            } else {
+                if (checkSelfPermission(android.Manifest.permission.READ_EXTERNAL_STORAGE)
+                    != PackageManager.PERMISSION_GRANTED) return out
+                @Suppress("DEPRECATION")
+                val dir = File(
+                    Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
+                    BACKUP_FOLDER)
+                val files = dir.listFiles() ?: emptyArray()
+                for (f in files) {
+                    if (!f.isFile || !f.name.startsWith("musicflow-backup-") ||
+                        !f.name.endsWith(".json")) continue
+                    out.add(mapOf(
+                        "uri" to f.absolutePath,
+                        "name" to f.name,
+                        "bytes" to f.length(),
+                        "at" to f.lastModified()))
+                }
+                out.sortByDescending { it["at"] as Long }
+            }
+        } catch (_: Exception) {
+        }
+        return out
+    }
+
+    private fun readBackupFile(uriString: String): String? {
+        if (uriString.isEmpty()) return null
+        return try {
+            if (uriString.startsWith("content://")) {
+                readTextFromUri(Uri.parse(uriString))
+            } else {
+                val file = File(uriString)
+                if (!file.isFile || file.length() > MAX_BACKUP_BYTES) return null
+                file.readText(Charsets.UTF_8)
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun readTextFromUri(uri: Uri): String? {
+        val input = contentResolver.openInputStream(uri) ?: return null
+        return input.use { stream ->
+            val buf = ByteArrayOutputStream()
+            val chunk = ByteArray(8192)
+            var total = 0
+            while (true) {
+                val n = stream.read(chunk)
+                if (n < 0) break
+                total += n
+                if (total > MAX_BACKUP_BYTES) throw IllegalStateException("备份文件过大")
+                buf.write(chunk, 0, n)
+            }
+            buf.toString("UTF-8")
+        }
+    }
+
+    private fun pickBackupFile(result: MethodChannel.Result) {
+        pendingPick?.success(null)
+        pendingPick = result
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "*/*"
+            putExtra(Intent.EXTRA_MIME_TYPES, arrayOf(
+                "application/json", "text/plain", "application/octet-stream"))
+        }
+        try {
+            @Suppress("DEPRECATION")
+            startActivityForResult(intent, PICK_BACKUP_REQUEST)
+        } catch (e: Exception) {
+            pendingPick = null
+            result.error("unavailable", e.message, null)
+        }
+    }
+
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode != PICK_BACKUP_REQUEST) return
+        val pending = pendingPick ?: return
+        pendingPick = null
+        if (resultCode != Activity.RESULT_OK) {
+            pending.success(null)
+            return
+        }
+        val uri = data?.data
+        if (uri == null) {
+            pending.success(null)
+            return
+        }
+        try {
+            pending.success(readTextFromUri(uri))
+        } catch (e: Exception) {
+            pending.error("read_failed", e.message, null)
+        }
+    }
+}
+
+/// Receives the installer's status broadcast. The system UI already tells the
+/// user whether install succeeded, so there is nothing to act on here.
+class InstallResultReceiver : BroadcastReceiver() {
+    override fun onReceive(context: Context?, intent: Intent?) {}
 }

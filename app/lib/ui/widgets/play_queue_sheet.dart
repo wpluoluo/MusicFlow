@@ -85,7 +85,7 @@ class _QueueSheet extends StatelessWidget {
                             radius: 6,
                             seed: s.name,
                             artist: s.artist,
-                            source: s.sources.first,
+                            source: s.primarySource,
                           ),
                           title: Text(s.name,
                               maxLines: 1,

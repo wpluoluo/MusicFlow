@@ -1,5 +1,22 @@
 # 发版流程
 
+## 发布签名（安卓，必须固定）
+
+所有发布版 APK 必须用同一把正式密钥签名：包名相同但签名变了，老用户无法覆盖安装，
+只能卸载重装并丢失数据；客户端在线更新也依赖这一点。
+
+密钥与配置不进仓库（见 `.gitignore`）：
+
+- 密钥：`keys/musicflow-release.jks`
+- 配置：`app/android/key.properties`（`storeFile` / `storePassword` / `keyAlias` / `keyPassword`）
+
+`app/android/app/build.gradle.kts` 只接受这把 release 密钥，缺少 `key.properties` 会直接构建失败，
+不会再悄悄回退到 debug 证书。换机器或做 CI 时，把这两份文件安全地带过去（或写成环境变量注入的
+同名文件），并定期离线备份。
+
+> 从旧 debug 签名切换到正式签名是一次性的：已安装旧版的设备需要先导出备份 → 卸载 → 安装
+> 正式签名版 → 导入备份；之后再更新都不会丢数据。`versionCode` 每次发版递增，否则系统拒绝升级。
+
 ## 版本号
 
 语义化版本 `主.次.修订`：

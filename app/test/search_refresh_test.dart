@@ -15,8 +15,18 @@ class _FakeEngine extends EngineClient {
   final List<String> queries = [];
 
   @override
+  Stream<SearchResult> searchStreamed(String query,
+      {Duration timeout = const Duration(seconds: 4),
+      List<String>? sources,
+      int page = 1}) async* {
+    yield await search(query, timeout: timeout, sources: sources, page: page);
+  }
+
+  @override
   Future<SearchResult> search(String query,
-      {Duration timeout = const Duration(seconds: 4), List<String>? sources}) async {
+      {Duration timeout = const Duration(seconds: 4),
+      List<String>? sources,
+      int page = 1}) async {
     queries.add(query);
     return SearchResult(
       query: query,

@@ -597,7 +597,7 @@ class _Track extends StatelessWidget {
               radius: 9,
               seed: song.name,
               artist: song.artist,
-              source: song.sources.first,
+              source: song.primarySource,
               playing: p.playing,
             ),
           ),

@@ -3,6 +3,7 @@ import 'package:provider/provider.dart';
 
 import '../../core/player_controller.dart';
 import '../widgets/mobile_player_bar.dart';
+import '../widgets/update_banner.dart';
 import 'discover_screen.dart';
 import 'library_screen.dart';
 import 'rank_screen.dart';
@@ -81,6 +82,23 @@ class _MobileShellState extends State<MobileShell> {
                       ],
                     )
                   : content,
+            ),
+          ),
+          // Update prompt floats just above the player bar (or the bottom edge
+          // when nothing is playing) on every section.
+          Positioned(
+            left: 10,
+            right: 10,
+            bottom: hasTrack
+                ? barInset + media.padding.bottom + 8
+                : media.padding.bottom + 12,
+            child: Center(
+              child: ConstrainedBox(
+                constraints: BoxConstraints(
+                  maxWidth: landscape ? 560 : double.infinity,
+                ),
+                child: const MobileUpdateBanner(),
+              ),
             ),
           ),
           // Floating, not docked: the page stays visible behind and around it.

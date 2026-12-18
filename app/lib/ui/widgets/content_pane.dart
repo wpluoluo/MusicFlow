@@ -59,6 +59,14 @@ class ContentPane extends StatelessWidget {
             isTopList: true,
             embedded: true,
           ),
+        PaneKind.album => PlaylistDetailScreen(
+            source: entry.source,
+            id: entry.id,
+            name: entry.title,
+            cover: entry.cover,
+            isAlbum: true,
+            embedded: true,
+          ),
         PaneKind.localList => PlaylistDetailScreen(
             name: entry.title,
             cover: entry.cover,

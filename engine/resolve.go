@@ -154,13 +154,22 @@ func Resolve(s Song) (Resolved, error) {
 				ID: s.ID, Name: s.Name, Artist: s.Artist,
 				Album: s.Album, Duration: s.Duration, Source: name,
 			}
-			if mc.ID == "" {
+			// Only the platform the id came from may use it. A merged row lists
+			// every source that carries the track, but the id is meaningless on
+			// the others: kuwo turned netease's 436346833 into a podcast
+			// episode instead of the song.
+			if mc.ID == "" || name != ownerOf(s) {
 				list, err := sr.search(keyword)
 				if err != nil || len(list) == 0 {
 					results <- result{cand: resolveCandidate{name: name}}
 					return
 				}
-				mc = pickBest(list, s)
+				best := pickBest(list, s)
+				if !plausibleMatch(best, s) {
+					results <- result{cand: resolveCandidate{name: name}}
+					return
+				}
+				mc = best
 				mc.Source = name
 			}
 			u, err := sr.dl(&mc)
@@ -300,4 +309,53 @@ func pickBest(list []model.Song, want Song) model.Song {
 		}
 	}
 	return best
+}
+
+// ownerOf reports which platform [s]'s id belongs to.
+//
+// Rows built by a search carry Owner. Rows that predate it (a saved playlist,
+// an older client) only have the comma-joined Source, where the first entry is
+// the platform that supplied the id.
+func ownerOf(s Song) string {
+	if o := strings.TrimSpace(s.Owner); o != "" {
+		return o
+	}
+	first := strings.TrimSpace(strings.SplitN(s.Source, ",", 2)[0])
+	if first == "" {
+		return strings.TrimSpace(s.Source)
+	}
+	return first
+}
+
+// plausibleMatch rejects a cross-platform search hit that is not the same
+// track. Without it, looking a song up on a platform that does not have it
+// happily downloads whatever ranked first for the keyword.
+func plausibleMatch(candidate model.Song, want Song) bool {
+	if strings.TrimSpace(candidate.ID) == "" {
+		return false
+	}
+	if normalizeKey(candidate.Name) != normalizeKey(want.Name) {
+		return false
+	}
+	// Artist strings differ in separators across platforms ("、" vs " / "), so
+	// compare the first credited name only.
+	if a, b := firstArtist(candidate.Artist), firstArtist(want.Artist); a != "" && b != "" && a != b {
+		return false
+	}
+	return true
+}
+
+// firstArtist returns the leading credited name, lowercased.
+func firstArtist(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return ""
+	}
+	// Split on the separators the five platforms use between artists.
+	for _, sep := range []string{"、", " / ", "/", "&", "feat.", "ft."} {
+		if i := strings.Index(s, sep); i > 0 {
+			s = s[:i]
+		}
+	}
+	return normalizeKey(s)
 }

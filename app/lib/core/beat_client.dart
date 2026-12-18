@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'package:http/http.dart' as http;
 
 import 'beat_grid.dart';
+import 'engine_port.dart';
 import 'models.dart';
 
 /// Fetches a precomputed beat grid from the local engine.
@@ -18,7 +19,7 @@ import 'models.dart';
 Future<void> requestBeatAnalysis(Song song) async {
   if (song.name.isEmpty) return;
   try {
-    final uri = Uri.parse('http://127.0.0.1:7788/beats/analyze');
+    final uri = Uri.parse('$engineBase/beats/analyze');
     await http
         .post(uri,
             headers: {'content-type': 'application/json'},
@@ -32,7 +33,7 @@ Future<void> requestBeatAnalysis(Song song) async {
 Future<BeatGrid?> fetchBeatGrid(String songKey) async {
   if (songKey.isEmpty) return null;
   try {
-    final uri = Uri.parse('http://127.0.0.1:7788/beats')
+    final uri = Uri.parse('$engineBase/beats')
         .replace(queryParameters: {'key': songKey});
     final r = await http.get(uri).timeout(const Duration(seconds: 5));
     if (r.statusCode != 200) return null;

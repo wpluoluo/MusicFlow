@@ -364,8 +364,19 @@ func SearchPlaylists(keyword string, timeout time.Duration) []Playlist {
 		}(p)
 	}
 	wg.Wait()
-	sort.SliceStable(out, func(i, j int) bool { return out[i].PlayCount > out[j].PlayCount })
-	return out
+	// Relevance first, hits as the tie-break, then platform/name/id so two
+	// identical searches return the same order regardless of which platform
+	// answered first.
+	return sortCollection(out, func(p Playlist) collectionOrder {
+		return collectionOrder{
+			score: collectionRelevance(p.Name, p.Creator, keyword),
+			play:  p.PlayCount,
+			extra: p.TrackCount,
+			src:   sourceRank(p.Source),
+			name:  p.Name,
+			id:    p.ID,
+		}
+	})
 }
 
 // HotKeywords returns a rotating set of search suggestions derived from the

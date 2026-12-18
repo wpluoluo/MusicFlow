@@ -166,7 +166,7 @@ class _SongTileState extends State<SongTile> {
       radius: 10,
       seed: widget.song.name,
       artist: widget.song.artist,
-      source: widget.song.sources.first,
+      source: widget.song.primarySource,
     );
   }
 

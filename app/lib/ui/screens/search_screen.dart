@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -40,41 +42,57 @@ class _SearchScreenState extends State<SearchScreen> {
   final _ctrl = TextEditingController();
   List<Song> _songs = [];
   List<Playlist> _playlists = [];
+  List<Playlist> _albums = [];
+  List<Artist> _artists = [];
   bool _searching = false;
   bool _searched = false;
   String? _error;
   String _summary = '';
+
+  /// Which kind of result is being shown. 0 songs, 1 playlists, 2 albums,
+  /// 3 artists. Each one is a real search on the engine — the previous
+  /// "全部/歌名/歌手/专辑" row only re-filtered the songs already on screen by
+  /// substring, so a query like "刘德华" matched no title and the list went
+  /// empty.
   int _mode = 0;
 
-  /// Which field the query must match. 0 = any, 1 = title, 2 = artist,
-  /// 3 = album. Filtering happens on the already-fetched results, so switching
-  /// a filter is instant and costs no extra request.
-  int _field = 0;
-
-  /// Applies the active field filter to a song list.
-  List<Song> _filtered(List<Song> songs) {
-    final q = _ctrl.text.trim().toLowerCase();
-    if (_field == 0 || q.isEmpty) return songs;
-    bool hit(String s) => s.toLowerCase().contains(q);
-    return songs.where((song) {
-      switch (_field) {
-        case 1:
-          return hit(song.name);
-        case 2:
-          return hit(song.artist);
-        case 3:
-          return hit(song.album);
-        default:
-          return true;
-      }
-    }).toList(growable: false);
-  } // 0 songs, 1 playlists
   List<String> _suggestions = [];
   List<String> _history = [];
 
   /// Increments per search so a slow earlier response cannot overwrite the
   /// results of a newer query.
   int _requestSeq = 0;
+
+  /// The query whose results are on screen.
+  ///
+  /// Paging must continue the query the rows came from, not whatever is typed
+  /// in the box right now: scrolling after editing the field without pressing
+  /// search would otherwise append page 2 of the new text to page 1 of the old.
+  String _query = '';
+
+  /// How many pages of songs have been merged into [_songs], and whether the
+  /// engine says there is another one. Paging is how the list stays instant
+  /// while still reaching an artist's whole catalogue.
+  int _page = 1;
+  bool _hasMore = false;
+  bool _loadingMore = false;
+
+  /// Guards the infinite-scroll fetch so a fling cannot fire several at once.
+  bool _moreRequested = false;
+
+  /// Whether another page can still be fetched for the current query.
+  bool get _canLoadMore => _mode == 0 && _hasMore && !_loadingMore;
+
+  /// Whether the list the current mode would draw has no rows yet.
+  ///
+  /// Scoped to the mode on purpose: the other modes keep their rows while a new
+  /// category loads, and counting those made the skeleton never appear.
+  bool get _currentListEmpty => switch (_mode) {
+        1 => _playlists.isEmpty,
+        2 => _albums.isEmpty,
+        3 => _artists.isEmpty,
+        _ => _songs.isEmpty,
+      };
 
   @override
   void initState() {
@@ -134,7 +152,12 @@ class _SearchScreenState extends State<SearchScreen> {
     super.dispose();
   }
 
-  Future<void> _doSearch() => _runSearch(_ctrl.text.trim(), guard: true);
+  /// [guard] blocks re-entry while a request is already in flight. Only the
+  /// text field's submit uses it; every other caller has just changed either
+  /// the query or the result kind, so its search must not be dropped — dropping
+  /// it left the mode chip showing a new category with the old list under it.
+  Future<void> _doSearch({bool guard = true}) =>
+      _runSearch(_ctrl.text.trim(), guard: guard);
 
   /// Performs a search. [guard] blocks re-entry from the text field while a
   /// request is already in flight; programmatic calls skip it so a new query is
@@ -150,40 +173,130 @@ class _SearchScreenState extends State<SearchScreen> {
       _searching = true;
       _error = null;
       _searched = true;
+      _query = q;
+      // The previous query/mode's summary no longer describes what is being
+      // fetched; leaving it up showed "已显示 137 首" while 歌手 was loading.
+      _summary = '';
+      // A new query starts from page 1; an in-flight page fetch for the old
+      // query is discarded because seq no longer matches.
+      _page = 1;
+      _hasMore = false;
+      _moreRequested = false;
+      _loadingMore = false;
     });
     try {
       final engine = context.read<EngineClient>();
-      if (_mode == 0) {
-        final settings = context.read<SettingsStore>();
-        // When "search all sources" is off, restrict to the fast, reliable
-        // platforms so results come back quickly.
-        final res = await engine.search(
-          q,
-          timeout: settings.searchTimeout,
-          sources: settings.searchAllSources
+      switch (_mode) {
+        case 1:
+          final res = await engine.searchPlaylists(q);
+          if (!mounted || seq != _requestSeq) return;
+          setState(() {
+            _playlists = res;
+            _summary = '${res.length} 个歌单';
+          });
+        case 2:
+          final res = await engine.searchAlbums(q);
+          if (!mounted || seq != _requestSeq) return;
+          setState(() {
+            _albums = res;
+            _summary = '${res.length} 张专辑';
+          });
+        case 3:
+          final res = await engine.searchArtists(q);
+          if (!mounted || seq != _requestSeq) return;
+          setState(() {
+            _artists = res;
+            _summary = '${res.length} 位歌手';
+          });
+        default:
+          final settings = context.read<SettingsStore>();
+          // When "search all sources" is off, restrict to the fast, reliable
+          // platforms so results come back quickly.
+          final sources = settings.searchAllSources
               ? null
-              : const ['netease', 'qq', 'kugou', 'kuwo'],
-        );
-        if (!mounted || seq != _requestSeq) return;
-        setState(() {
-          _songs = res.songs;
-          final parts = <String>['${res.songs.length} 首', '${res.elapsedMs}ms'];
-          if (res.timedOutSources.isNotEmpty) parts.add('超时: ${res.timedOutSources.join(",")}');
-          if (res.failedSources.isNotEmpty) parts.add('失败: ${res.failedSources.join(",")}');
-          _summary = parts.join(' · ');
-        });
-      } else {
-        final res = await engine.searchPlaylists(q);
-        if (!mounted || seq != _requestSeq) return;
-        setState(() {
-          _playlists = res;
-          _summary = '${res.length} 个歌单';
-        });
+              : const ['netease', 'qq', 'kugou', 'kuwo'];
+          // Streamed: one platform can take seconds to answer while the rest
+          // are back in a few hundred milliseconds, and blocking on the slowest
+          // left the screen empty the whole time. Each snapshot redraws the
+          // list, so rows appear as they arrive.
+          await for (final res in engine.searchStreamed(
+            q,
+            timeout: settings.searchTimeout,
+            sources: sources,
+          )) {
+            if (!mounted || seq != _requestSeq) return;
+            setState(() {
+              _songs = res.songs;
+              _page = res.page;
+              _hasMore = res.hasMore;
+              _moreRequested = false;
+              _summary = _songSummary(res);
+            });
+          }
       }
     } catch (e) {
       if (mounted && seq == _requestSeq) setState(() => _error = '$e');
     } finally {
       if (mounted && seq == _requestSeq) setState(() => _searching = false);
+    }
+  }
+
+  String _songSummary(SearchResult res) {
+    // "266 首" reads as the total. It is not: the platforms keep answering for
+    // later pages, so say so instead of letting the number look final.
+    final parts = <String>[
+      res.hasMore ? '已显示 ${res.songs.length} 首，还有更多' : '${res.songs.length} 首',
+      '${res.elapsedMs}ms',
+    ];
+    if (res.timedOutSources.isNotEmpty) parts.add('超时: ${res.timedOutSources.join(",")}');
+    if (res.failedSources.isNotEmpty) parts.add('失败: ${res.failedSources.join(",")}');
+    return parts.join(' · ');
+  }
+
+  /// Summary for the merged rows, used after a page is appended or after a
+  /// collection replaces the list.
+  String _rowSummary(int count, {bool more = false}) =>
+      more ? '已显示 $count 首，还有更多' : '$count 首';
+
+  /// Fetches the next page of songs and appends it to the list.
+  ///
+  /// Called while the user scrolls, so the first page is never slowed down by
+  /// results they may not reach. Rows already on screen win: the engine's pages
+  /// come from live platform searches, and the same track can appear on two
+  /// consecutive pages.
+  Future<void> _loadMore() async {
+    if (!_canLoadMore || _moreRequested) return;
+    _moreRequested = true;
+    // setState, not a bare assignment: the list draws an extra spinner row
+    // while a page is on its way, and without a rebuild it never appeared.
+    setState(() => _loadingMore = true);
+    final seq = _requestSeq;
+    try {
+      final engine = context.read<EngineClient>();
+      final settings = context.read<SettingsStore>();
+      final res = await engine.search(
+        _query,
+        timeout: settings.searchTimeout,
+        sources: settings.searchAllSources
+            ? null
+            : const ['netease', 'qq', 'kugou', 'kuwo'],
+        page: _page + 1,
+      );
+      if (!mounted || seq != _requestSeq) return;
+      setState(() {
+        final seen = _songs.map((s) => s.key).toSet();
+        final fresh = res.songs.where((s) => seen.add(s.key)).toList();
+        _songs = [..._songs, ...fresh];
+        _page = res.page;
+        _hasMore = res.hasMore;
+        _summary = _rowSummary(_songs.length, more: _hasMore);
+      });
+    } catch (_) {
+      // A failed page just stops the scroll; the rows already shown stay.
+      if (mounted && seq == _requestSeq) setState(() => _hasMore = false);
+    } finally {
+      _moreRequested = false;
+      if (mounted) setState(() => _loadingMore = false);
     }
   }
 
@@ -223,7 +336,12 @@ class _SearchScreenState extends State<SearchScreen> {
             textInputAction: TextInputAction.search,
             onSubmitted: (_) => _doSearch(),
             decoration: InputDecoration(
-              hintText: _mode == 0 ? '歌曲、歌手' : '歌单名称',
+              hintText: switch (_mode) {
+                0 => '歌曲、歌手、专辑',
+                1 => '歌单名称',
+                2 => '专辑名称',
+                _ => '歌手名称',
+              },
               prefixIcon: const Icon(Icons.search, size: 22),
               suffixIcon: _searching
                   ? const Padding(
@@ -247,32 +365,20 @@ class _SearchScreenState extends State<SearchScreen> {
             ),
           ),
           if (!widget.hideField) const SizedBox(height: 10),
-          Row(
+          Wrap(
+            spacing: 8,
+            runSpacing: 6,
             children: [
-              _modeChip('单曲', 0),
-              const SizedBox(width: 8),
+              _modeChip('歌曲', 0),
               _modeChip('歌单', 1),
+              _modeChip('专辑', 2),
+              _modeChip('歌手', 3),
             ],
           ),
-          // Field filter: narrow the results to title, artist or album matches.
-          // Only meaningful for song results, so it is hidden in playlist mode.
-          if (_mode == 0) ...[
-            const SizedBox(height: 8),
-            Wrap(
-              spacing: 8,
-              runSpacing: 6,
-              children: [
-                _fieldChip('全部', 0),
-                _fieldChip('歌名', 1),
-                _fieldChip('歌手', 2),
-                _fieldChip('专辑', 3),
-              ],
-            ),
-          ],
           if (_searched && _summary.isNotEmpty)
             Padding(
               padding: const EdgeInsets.only(top: 8),
-              child: Text(_summaryText(),
+              child: Text(_summary,
                   style: TextStyle(
                       fontSize: 11.5,
                       color: Colors.white.withValues(alpha: 0.4))),
@@ -282,54 +388,18 @@ class _SearchScreenState extends State<SearchScreen> {
     );
   }
 
-  /// Summary line, reflecting the active filter.
-  ///
-  /// Built at render time so the count updates when a field filter is switched
-  /// instead of staying at the unfiltered total.
-  String _summaryText() {
-    if (_mode != 0 || _field == 0) return _summary;
-    final shown = _filtered(_songs).length;
-    return '$shown/${_songs.length} 首 · ${_summary.split(' · ').skip(1).join(' · ')}';
-  }
-
-  /// Small chip for the field filter row.
-  Widget _fieldChip(String label, int value) {
-    final active = _field == value;
-    final scheme = Theme.of(context).colorScheme;
-    return GestureDetector(
-      onTap: () => setState(() => _field = value),
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 5),
-        decoration: BoxDecoration(
-          color: active
-              ? scheme.primary.withValues(alpha: 0.18)
-              : Colors.transparent,
-          borderRadius: BorderRadius.circular(14),
-          border: Border.all(
-            color: active
-                ? scheme.primary.withValues(alpha: 0.5)
-                : scheme.onSurface.withValues(alpha: 0.10),
-          ),
-        ),
-        child: Text(label,
-            style: TextStyle(
-                fontSize: 11.5,
-                fontWeight: active ? FontWeight.w600 : FontWeight.w400,
-                color: active
-                    ? scheme.primary
-                    : scheme.onSurface.withValues(alpha: 0.6),
-                decoration: TextDecoration.none)),
-      ),
-    );
-  }
-
+  /// Mode chip for the result-kind row.
   Widget _modeChip(String label, int value) {
     final active = _mode == value;
     final primary = Theme.of(context).colorScheme.primary;
     return GestureDetector(
       onTap: () {
+        if (_mode == value) return;
         setState(() => _mode = value);
-        if (_searched) _doSearch();
+        // Every mode is a different query, so switching re-runs the search
+        // instead of re-filtering what is already on screen. Not guarded: the
+        // category has already changed on screen, so this search must run.
+        if (_searched) _doSearch(guard: false);
       },
       child: Container(
         padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
@@ -365,8 +435,13 @@ class _SearchScreenState extends State<SearchScreen> {
         ),
       );
     }
-    if (_searching && _songs.isEmpty && _playlists.isEmpty) {
+    // Loading must show a spinner, not the empty-state text. The check has to
+    // be per mode: switching category left the previous category's rows in
+    // place, so requiring every list to be empty never held and the new
+    // category flashed "没有找到专辑" while its request was still in flight.
+    if (_searching && _currentListEmpty) {
       return ListView.builder(
+        key: const ValueKey('search-loading'),
         padding: EdgeInsets.only(
             left: 12, right: 12, bottom: MediaQuery.paddingOf(context).bottom),
         itemCount: 8,
@@ -374,70 +449,210 @@ class _SearchScreenState extends State<SearchScreen> {
       );
     }
     if (!_searched) return _suggestionsView();
-    if (_mode == 0) {
-      if (_songs.isEmpty) return const Center(child: Text('没有找到歌曲', style: TextStyle(color: Colors.white38)));
-      final player = context.watch<PlayerController>();
-      final visible = _filtered(_songs);
-      if (visible.isEmpty) {
-        return const Center(
-            child: Text('没有匹配的歌曲', style: TextStyle(color: Colors.white38)));
-      }
-      return ListView.builder(
+    switch (_mode) {
+      case 1:
+        return _playlistList();
+      case 2:
+        return _albumList();
+      case 3:
+        return _artistList();
+    }
+    if (_songs.isEmpty) return const Center(child: Text('没有找到歌曲', style: TextStyle(color: Colors.white38)));
+    final player = context.watch<PlayerController>();
+    return NotificationListener<ScrollNotification>(
+      // Paging is driven by the scroll position rather than a button: the next
+      // page starts loading just before the list runs out, so scrolling never
+      // hits a hard end while the platforms still have matches.
+      onNotification: (n) {
+        if (_canLoadMore && n.metrics.pixels >= n.metrics.maxScrollExtent - 400) {
+          unawaited(_loadMore());
+        }
+        return false;
+      },
+      child: ListView.builder(
         padding: EdgeInsets.fromLTRB(
             12, 0, 12, 12 + MediaQuery.paddingOf(context).bottom),
-        itemCount: visible.length,
+        // One extra row for the spinner while a page is on its way.
+        itemCount: _songs.length + (_loadingMore ? 1 : 0),
         itemBuilder: (context, i) {
-          final s = visible[i];
+          if (i >= _songs.length) {
+            return const Padding(
+              padding: EdgeInsets.symmetric(vertical: 18),
+              child: Center(
+                child: SizedBox(
+                  width: 18,
+                  height: 18,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                ),
+              ),
+            );
+          }
+          final s = _songs[i];
           return SongTile(
             song: s,
             highlighted: player.currentSong?.key == s.key,
             // The visible list becomes the queue, so next/previous follow what
             // the user is actually looking at.
-            onTap: () => player.playSong(s, context: visible),
+            onTap: () => player.playSong(s, context: _songs),
             onShowActions: (rect) => _showActions(s, rect),
           );
         },
-      );
+      ),
+    );
+  }
+
+  Widget _playlistList() {
+    if (_playlists.isEmpty) {
+      return const Center(child: Text('没有找到歌单', style: TextStyle(color: Colors.white38)));
     }
-    if (_playlists.isEmpty) return const Center(child: Text('没有找到歌单', style: TextStyle(color: Colors.white38)));
     return ListView.builder(
       padding: EdgeInsets.fromLTRB(
           12, 0, 12, 12 + MediaQuery.paddingOf(context).bottom),
       itemCount: _playlists.length,
       itemBuilder: (context, i) {
         final p = _playlists[i];
-        return ListTile(
-          leading: ClipRRect(
-            borderRadius: BorderRadius.circular(8),
-            child: SizedBox(
-              width: 48,
-              height: 48,
-              child: p.cover.isEmpty
-                  ? Container(color: Colors.white10, child: const Icon(Icons.queue_music, size: 20))
-                  : Image.network(p.cover, fit: BoxFit.cover,
-                      errorBuilder: (_, __, ___) => Container(color: Colors.white10)),
-            ),
-          ),
-          title: Text(p.name, maxLines: 1, overflow: TextOverflow.ellipsis),
-          subtitle: Text('${p.source} · ${p.trackCount} 首',
-              style: TextStyle(fontSize: 11.5, color: Colors.white.withValues(alpha: 0.45))),
-          onTap: () async {
-            final songs = await context.read<EngineClient>().playlistSongs(p.source, p.id);
-            if (!context.mounted) return;
-            if (songs.isEmpty) {
-              ScaffoldMessenger.of(context).showSnackBar(
-                  const SnackBar(content: Text('歌单为空或读取失败')));
-              return;
-            }
-            setState(() {
-              _songs = songs;
-              _mode = 0;
-              _summary = '${p.name} · ${songs.length} 首';
-            });
-          },
+        return _collectionTile(
+          p,
+          placeholderIcon: Icons.queue_music,
+          emptyMessage: '歌单为空或读取失败',
+          load: (engine) => engine.playlistSongs(p.source, p.id),
         );
       },
     );
+  }
+
+  Widget _albumList() {
+    if (_albums.isEmpty) {
+      return const Center(child: Text('没有找到专辑', style: TextStyle(color: Colors.white38)));
+    }
+    return ListView.builder(
+      padding: EdgeInsets.fromLTRB(
+          12, 0, 12, 12 + MediaQuery.paddingOf(context).bottom),
+      itemCount: _albums.length,
+      itemBuilder: (context, i) {
+        final p = _albums[i];
+        return _collectionTile(
+          p,
+          placeholderIcon: Icons.album_outlined,
+          emptyMessage: '专辑为空或读取失败',
+          load: (engine) => engine.albumSongs(p.source, p.id),
+        );
+      },
+    );
+  }
+
+  /// Shared row for playlist and album results: artwork, name, source + count,
+  /// and a tap that replaces the list with that collection's tracks.
+  Widget _collectionTile(
+    Playlist p, {
+    required IconData placeholderIcon,
+    required String emptyMessage,
+    required Future<List<Song>> Function(EngineClient) load,
+  }) {
+    return ListTile(
+      leading: ClipRRect(
+        borderRadius: BorderRadius.circular(8),
+        child: SizedBox(
+          width: 48,
+          height: 48,
+          child: p.cover.isEmpty
+              ? Container(color: Colors.white10, child: Icon(placeholderIcon, size: 20))
+              : Image.network(p.cover, fit: BoxFit.cover,
+                  errorBuilder: (_, __, ___) => Container(color: Colors.white10)),
+        ),
+      ),
+      title: Text(p.name, maxLines: 1, overflow: TextOverflow.ellipsis),
+      subtitle: Text('${p.source} · ${p.trackCount} 首',
+          style: TextStyle(fontSize: 11.5, color: Colors.white.withValues(alpha: 0.45))),
+      onTap: () async {
+        final songs = await load(context.read<EngineClient>());
+        if (!mounted) return;
+        if (songs.isEmpty) {
+          ScaffoldMessenger.of(context).showSnackBar(
+              SnackBar(content: Text(emptyMessage)));
+          return;
+        }
+        setState(() {
+          _songs = songs;
+          _mode = 0;
+          _summary = '${p.name} · ${songs.length} 首';
+          // These rows are the whole collection, not a page of a search: stop
+          // paging, or scrolling would append unrelated search results to it.
+          _hasMore = false;
+          _page = 1;
+          _query = '';
+        });
+      },
+    );
+  }
+
+  Widget _artistList() {
+    if (_artists.isEmpty) {
+      return const Center(child: Text('没有找到歌手', style: TextStyle(color: Colors.white38)));
+    }
+    return ListView.builder(
+      padding: EdgeInsets.fromLTRB(
+          12, 0, 12, 12 + MediaQuery.paddingOf(context).bottom),
+      itemCount: _artists.length,
+      itemBuilder: (context, i) {
+        final a = _artists[i];
+        final sub = <String>[
+          if (a.songCount > 0) '${a.songCount} 首',
+          if (a.albumCount > 0) '${a.albumCount} 张专辑',
+          a.source,
+        ].join(' · ');
+        return ListTile(
+          leading: ClipRRect(
+            borderRadius: BorderRadius.circular(24),
+            child: SizedBox(
+              width: 48,
+              height: 48,
+              child: a.cover.isEmpty
+                  ? Container(
+                      color: Colors.white10,
+                      child: const Icon(Icons.person_outline, size: 22))
+                  : Image.network(a.cover, fit: BoxFit.cover,
+                      errorBuilder: (_, __, ___) => Container(color: Colors.white10)),
+            ),
+          ),
+          title: Text(a.name, maxLines: 1, overflow: TextOverflow.ellipsis),
+          subtitle: Text(sub,
+              style: TextStyle(fontSize: 11.5, color: Colors.white.withValues(alpha: 0.45))),
+          onTap: () => _openArtist(a),
+        );
+      },
+    );
+  }
+
+  /// Loads an artist's songs, trying each platform they were found on until one
+  /// returns a catalogue: not every platform exposes songs for every artist id.
+  Future<void> _openArtist(Artist a) async {
+    final engine = context.read<EngineClient>();
+    List<Song> songs = const [];
+    for (final ref in a.allRefs) {
+      try {
+        songs = await engine.artistSongs(ref.source, ref.id, name: a.name);
+      } catch (_) {
+        songs = const [];
+      }
+      if (songs.isNotEmpty) break;
+    }
+    if (!mounted) return;
+    if (songs.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('没有读取到这位歌手的歌曲')));
+      return;
+    }
+    setState(() {
+      _songs = songs;
+      _mode = 0;
+      _summary = '${a.name} · ${songs.length} 首';
+      // An artist's catalogue is not a search page: paging would append rows
+      // for whatever keyword happens to be in the box.
+      _hasMore = false;
+      _page = 1;
+      _query = '';
+    });
   }
 
   Widget _suggestionsView() {
@@ -482,7 +697,7 @@ class _SearchScreenState extends State<SearchScreen> {
                   GestureDetector(
                     onTap: () {
                       _ctrl.text = h;
-                      _doSearch();
+                      _doSearch(guard: false);
                     },
                     child: Container(
                       padding: const EdgeInsets.symmetric(
@@ -513,7 +728,7 @@ class _SearchScreenState extends State<SearchScreen> {
                 GestureDetector(
                   onTap: () {
                     _ctrl.text = k;
-                    _doSearch();
+                    _doSearch(guard: false);
                   },
                   child: Container(
                     padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),

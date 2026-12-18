@@ -35,6 +35,11 @@ type Song struct {
 	Cover    string `json:"cover"`
 	Bitrate  int    `json:"bitrate"`
 	IsVIP    bool   `json:"isVip"`
+	// Owner is the one platform [ID] actually belongs to. [Source] becomes a
+	// comma-joined list after merging, and the id means nothing on the other
+	// platforms: handing netease's id to kuwo's download endpoint returned a
+	// completely different track.
+	Owner string `json:"owner,omitempty"`
 }
 
 type SearchResult struct {
@@ -43,6 +48,15 @@ type SearchResult struct {
 	Songs   []Song   `json:"songs"`
 	Failed  []string `json:"failedSources"`
 	Missed  []string `json:"timedOutSources"`
+	// Page is the 1-based page this response covers, and HasMore says the
+	// client should come back for the next one. Results arrive a page at a
+	// time so the list can stay instant while scrolling reaches further.
+	Page    int  `json:"page"`
+	HasMore bool `json:"hasMore"`
+	// Final marks the last snapshot of a streamed search. Plain responses
+	// leave it false and are complete anyway, so the client only uses it to
+	// decide whether to keep waiting.
+	Final bool `json:"final,omitempty"`
 }
 
 // ---------- source registry ----------
@@ -74,46 +88,79 @@ func findSource(name string) *source {
 
 // ---------- search ----------
 
-// SearchAll queries every source concurrently. A slow or broken source is
-// dropped at the deadline instead of holding up the whole response, which is
-// what makes "search everything" fast enough to be the default.
-// SearchAllSources searches only the requested sources; an empty list means all.
+// SearchAllSources restricts the fan-out to the requested sources; an empty
+// list means all. The filter is applied before querying rather than to the
+// merged result: merged rows carry a comma-joined source list in sorted order,
+// so filtering afterwards dropped rows whose first source was not on the list.
 func SearchAllSources(query string, timeout time.Duration, only []string) SearchResult {
-	if len(only) == 0 {
-		return SearchAll(query, timeout)
-	}
-	allowed := make(map[string]bool, len(only))
-	for _, s := range only {
-		allowed[s] = true
-	}
-	// Reuse SearchAll then filter, which keeps one code path for fan-out,
-	// timeout handling and de-duplication.
-	res := SearchAll(query, timeout)
-	filtered := make([]Song, 0, len(res.Songs))
-	for _, s := range res.Songs {
-		primary := s.Source
-		if i := strings.Index(primary, ","); i > 0 {
-			primary = primary[:i]
-		}
-		if allowed[primary] {
-			filtered = append(filtered, s)
-		}
-	}
-	res.Songs = filtered
-	return res
+	return SearchPage(query, 1, timeout, only)
 }
 
-func SearchAll(query string, timeout time.Duration) SearchResult {
-	started := time.Now()
-	var wg sync.WaitGroup
-	var mu sync.Mutex
-	songs := make([]Song, 0, 64)
-	failed := make([]string, 0, 4)
-	missed := make([]string, 0, 4)
+// SearchPage fetches one 1-based page of results from every source.
+//
+// Paging is how the list stays instant while still reaching an artist's whole
+// catalogue: page 1 costs the same single request per platform as before, and
+// later pages are only fetched when the client scrolls to them.
+func SearchPage(query string, page int, timeout time.Duration, only []string) SearchResult {
+	if page < 1 {
+		page = 1
+	}
+	if page > MaxSearchPages {
+		return SearchResult{Query: query, Songs: []Song{}, Failed: []string{}, Missed: []string{}, Page: page}
+	}
+	var allowed map[string]bool
+	if len(only) > 0 {
+		allowed = make(map[string]bool, len(only))
+		for _, s := range only {
+			allowed[s] = true
+		}
+	}
+	return searchAll(query, page, timeout, allowed)
+}
 
-	for _, s := range sources {
+// searchAll queries every source concurrently for the first page. A slow or
+// broken source is dropped at the deadline instead of holding up the whole
+// response, which is what makes "search everything" fast enough to be the
+// default.
+func SearchAll(query string, timeout time.Duration) SearchResult {
+	return searchAll(query, 1, timeout, nil)
+}
+
+// sourceResult is one platform's answer to one search, as it arrives.
+//
+// Sources are streamed rather than gathered: four of the five answer in under
+// half a second while QQ can take five, and waiting for the last one meant the
+// user stared at nothing for the whole deadline even though almost everything
+// was already in.
+type sourceResult struct {
+	Source string
+	Songs  []Song
+	Err    bool
+	// TimedOut is set when the deadline passed before this source answered.
+	TimedOut bool
+	// HasMore is this source's own verdict: it filled its page.
+	HasMore bool
+}
+
+// searchStream runs the same fan-out as searchAll but delivers each platform's
+// rows the moment they arrive. The channel is closed when every source has
+// answered or the deadline has passed.
+//
+// Ordering across sources is arrival order on purpose: the caller renders what
+// it has instead of blocking on the slowest platform.
+func searchStream(query string, page int, timeout time.Duration, allowed map[string]bool) <-chan sourceResult {
+	out := make(chan sourceResult, len(wideSearchers))
+	var wg sync.WaitGroup
+
+	for _, s := range wideSearchers {
+		if allowed != nil && !allowed[s.name] {
+			continue
+		}
 		wg.Add(1)
-		go func(s source) {
+		go func(s struct {
+			name string
+			fn   func(string, int) ([]model.Song, error)
+		}) {
 			defer wg.Done()
 			type res struct {
 				list []model.Song
@@ -121,17 +168,16 @@ func SearchAll(query string, timeout time.Duration) SearchResult {
 			}
 			done := make(chan res, 1)
 			go func() {
-				l, e := s.search(query)
+				l, e := s.fn(query, page)
 				done <- res{l, e}
 			}()
 			select {
 			case r := <-done:
-				mu.Lock()
-				defer mu.Unlock()
 				if r.err != nil {
-					failed = append(failed, s.name)
+					out <- sourceResult{Source: s.name, Err: true}
 					return
 				}
+				songs := make([]Song, 0, len(r.list))
 				for _, it := range r.list {
 					songs = append(songs, Song{
 						ID: it.ID, Name: it.Name, Artist: it.Artist, Album: it.Album,
@@ -139,29 +185,107 @@ func SearchAll(query string, timeout time.Duration) SearchResult {
 						Bitrate: it.Bitrate, IsVIP: it.IsVIP,
 					})
 				}
+				out <- sourceResult{
+					Source:  s.name,
+					Songs:   songs,
+					HasMore: len(r.list) >= pageSizeFor(s.name),
+				}
 			case <-time.After(timeout):
-				mu.Lock()
-				missed = append(missed, s.name)
-				mu.Unlock()
+				out <- sourceResult{Source: s.name, TimedOut: true}
 			}
 		}(s)
 	}
-	wg.Wait()
 
-	// Group identical tracks across platforms so the UI can show one row per
-	// song with several playable sources, like a real music app.
-	songs = mergeDuplicates(songs)
-	sort.SliceStable(songs, func(i, j int) bool {
-		if songs[i].Name != songs[j].Name {
-			return songs[i].Name < songs[j].Name
+	go func() {
+		wg.Wait()
+		close(out)
+	}()
+	return out
+}
+
+// mergeSourceResults folds the streamed answers into one response.
+//
+// The same merge searchAll applied, run on whatever has arrived so far, so a
+// track two platforms both returned collapses into one row the moment the
+// second copy lands. Source priority still decides which platform's id wins,
+// so the result does not depend on arrival order — and neither does the row
+// order: rows are ranked by how well they answer [query], with each platform's
+// own result index as the popularity tie-break, so a late source's exact match
+// lands at the top instead of at the bottom.
+func mergeSourceResults(results []sourceResult, query string, page int) SearchResult {
+	songs := make([]Song, 0, 64)
+	failed := make([]string, 0, 4)
+	missed := make([]string, 0, 4)
+	hasMore := false
+	// Best (smallest) index each track reached in any platform's own answer.
+	pos := make(map[string]int, 64)
+	for _, r := range results {
+		switch {
+		case r.Err:
+			failed = append(failed, r.Source)
+		case r.TimedOut:
+			missed = append(missed, r.Source)
+		default:
+			if r.HasMore {
+				hasMore = true
+			}
+			for i, s := range r.Songs {
+				k := songKey(s)
+				if prev, ok := pos[k]; !ok || i < prev {
+					pos[k] = i
+				}
+				songs = append(songs, s)
+			}
 		}
-		return songs[i].Artist < songs[j].Artist
-	})
-
-	return SearchResult{
-		Query: query, Elapsed: int(time.Since(started).Milliseconds()),
-		Songs: songs, Failed: failed, Missed: missed,
 	}
+	songs = mergeDuplicates(songs)
+	artistSearch := artistIntent(songs, query)
+	ranked := make([]songRank, 0, len(songs))
+	for _, s := range songs {
+		p, ok := pos[songKey(s)]
+		if !ok {
+			p = len(songs)
+		}
+		ranked = append(ranked, songRank{
+			song: s, score: songRelevanceFor(s, query, artistSearch), pos: p, src: sourceRank(s.Owner),
+		})
+	}
+	sort.SliceStable(ranked, func(i, j int) bool { return lessSongRank(ranked[i], ranked[j]) })
+	out := make([]Song, 0, len(ranked))
+	for _, r := range ranked {
+		out = append(out, r.song)
+	}
+	return SearchResult{
+		Songs: out, Failed: failed, Missed: missed,
+		Page: page, HasMore: hasMore,
+	}
+}
+
+// searchAll is the whole-response form of searchStream: it waits for every
+// source and merges once. Kept for callers that cannot stream (tests, and the
+// non-streaming /search).
+func searchAll(query string, page int, timeout time.Duration, allowed map[string]bool) SearchResult {
+	started := time.Now()
+	results := make([]sourceResult, 0, len(wideSearchers))
+	for r := range searchStream(query, page, timeout, allowed) {
+		results = append(results, r)
+	}
+	out := mergeSourceResults(results, query, page)
+	out.Query = query
+	out.Elapsed = int(time.Since(started).Milliseconds())
+	return out
+}
+
+// pageSizeFor reports how many rows a platform returns for a full page, so a
+// short page can be read as "no more results" rather than a failure.
+func pageSizeFor(source string) int {
+	switch source {
+	case "netease":
+		return neteaseSearchPageSize
+	case "migu":
+		return 20 // migu caps a page server-side
+	}
+	return SongSearchPageSize
 }
 
 func normalizeKey(s string) string {
@@ -170,11 +294,25 @@ func normalizeKey(s string) string {
 	return r.Replace(s)
 }
 
-// mergeDuplicates keeps the first occurrence of a (name, artist) pair and
-// remembers every source that can serve it.
+// sourceRank orders platforms for merge decisions. The first platform in
+// wideSearchers wins, so a merged row's id and owner do not depend on which
+// goroutine happened to finish first — that made the same track look like a
+// different one between two identical searches.
+func sourceRank(name string) int {
+	for i, s := range wideSearchers {
+		if s.name == name {
+			return i
+		}
+	}
+	return len(wideSearchers)
+}
+
+// mergeDuplicates keeps one occurrence of a (name, artist) pair and remembers
+// every source that can serve it.
 func mergeDuplicates(in []Song) []Song {
 	type group struct {
 		song    Song
+		owner   string
 		sources []string
 	}
 	seen := make(map[string]*group, len(in))
@@ -183,19 +321,27 @@ func mergeDuplicates(in []Song) []Song {
 		k := normalizeKey(s.Name) + "|" + normalizeKey(s.Artist)
 		if g, ok := seen[k]; ok {
 			g.sources = append(g.sources, s.Source)
+			// Keep the higher-priority platform's id and metadata so the row
+			// is the same no matter which source answered first.
+			if sourceRank(s.Source) < sourceRank(g.owner) {
+				g.song = s
+				g.owner = s.Source
+			}
 			continue
 		}
 		cp := s
-		seen[k] = &group{song: cp, sources: []string{s.Source}}
+		seen[k] = &group{song: cp, owner: s.Source, sources: []string{s.Source}}
 		order = append(order, k)
 	}
 	out := make([]Song, 0, len(order))
 	for _, k := range order {
 		g := seen[k]
-		// Sort and de-duplicate: sources arrive in goroutine completion order, so
-		// the joined string used to differ between identical searches. That made
-		// the client's stable song key change and broke "is this playing" checks
-		// and playlist de-duplication.
+		// The id belongs to the platform this row came from, recorded before
+		// Source is widened into a joined list. Every other source in that list
+		// has its own id for the same track, so Resolve must look them up
+		// rather than reuse this one: handing netease's id to kuwo returned a
+		// completely different song.
+		g.song.Owner = g.owner
 		g.song.Source = strings.Join(sortedUnique(g.sources), ",")
 		out = append(out, g.song)
 	}
@@ -236,6 +382,11 @@ type Resolved struct {
 }
 
 var ErrNoSource = fmt.Errorf("no playable source")
+
+// engineApp identifies this process in /health. The launcher uses it to tell a
+// MusicFlow engine apart from an unrelated program that happens to own the
+// port, and to refuse to adopt an engine left by an earlier build.
+const engineApp = "musicflow-engine"
 
 // ---------- HTTP server ----------
 
@@ -285,7 +436,20 @@ func RunServer(port int) error {
 		writeJSON(w, out)
 	})
 	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, map[string]any{"ok": true, "sources": len(sources)})
+		// The launcher has to tell this engine apart from whatever else may be
+		// listening on the port, and an engine left by an earlier build from
+		// the one it just unpacked. Without that it reused the leftover and the
+		// new UI called routes that build did not have.
+		out := map[string]any{
+			"ok":      true,
+			"sources": len(sources),
+			"app":     engineApp,
+			"pid":     os.Getpid(),
+		}
+		if exe, err := os.Executable(); err == nil {
+			out["exe"] = exe
+		}
+		writeJSON(w, out)
 	})
 
 	mux.HandleFunc("/search", func(w http.ResponseWriter, r *http.Request) {
@@ -310,7 +474,102 @@ func RunServer(port int) error {
 				}
 			}
 		}
-		writeJSON(w, SearchAllSources(q, to, only))
+		// page= lets the client pull further results while the user scrolls,
+		// so the first page stays as fast as it was.
+		page := 1
+		if v := r.URL.Query().Get("page"); v != "" {
+			fmt.Sscanf(v, "%d", &page)
+		}
+		writeJSON(w, SearchPage(q, page, to, only))
+	})
+
+	// /search/stream is the same search, delivered as the sources answer.
+	//
+	// NDJSON, one object per line, flushed as it is produced: a snapshot of the
+	// merged rows each time another platform lands, then a final object with
+	// `final:true`. The UI draws the first snapshot instead of waiting for the
+	// slowest platform — QQ takes five seconds to fail, and blocking on it left
+	// the screen empty while four platforms had already answered in under half
+	// a second.
+	mux.HandleFunc("/search/stream", func(w http.ResponseWriter, r *http.Request) {
+		q := strings.TrimSpace(r.URL.Query().Get("q"))
+		if q == "" {
+			http.Error(w, "missing q", 400)
+			return
+		}
+		to := 3 * time.Second
+		if v := r.URL.Query().Get("timeout"); v != "" {
+			if d, err := time.ParseDuration(v); err == nil {
+				to = d
+			}
+		}
+		var only []string
+		if v := r.URL.Query().Get("sources"); v != "" {
+			for _, p := range strings.Split(v, ",") {
+				if p = strings.TrimSpace(p); p != "" {
+					only = append(only, p)
+				}
+			}
+		}
+		page := 1
+		if v := r.URL.Query().Get("page"); v != "" {
+			fmt.Sscanf(v, "%d", &page)
+		}
+		flusher, ok := w.(http.Flusher)
+		if !ok {
+			writeJSON(w, SearchPage(q, page, to, only))
+			return
+		}
+		w.Header().Set("Content-Type", "application/x-ndjson; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(200)
+		flusher.Flush()
+
+		started := time.Now()
+		var allowed map[string]bool
+		if len(only) > 0 {
+			allowed = make(map[string]bool, len(only))
+			for _, s := range only {
+				allowed[s] = true
+			}
+		}
+
+		// A source may not be asked to search past the last page.
+		if page < 1 {
+			page = 1
+		}
+		if page > MaxSearchPages {
+			writeLine(w, flusher, map[string]any{
+				"query": q, "songs": []Song{}, "page": page, "final": true,
+				"elapsedMs": 0,
+			})
+			return
+		}
+
+		results := make([]sourceResult, 0, len(wideSearchers))
+		enc := json.NewEncoder(w)
+		for r := range searchStream(q, page, to, allowed) {
+			results = append(results, r)
+			merged := mergeSourceResults(results, q, page)
+			merged.Query = q
+			merged.Elapsed = int(time.Since(started).Milliseconds())
+			merged.Final = false
+			if err := enc.Encode(merged); err == nil {
+				flusher.Flush()
+			} else {
+				// The client went away mid-stream; nothing left to send.
+				return
+			}
+		}
+
+		merged := mergeSourceResults(results, q, page)
+		merged.Query = q
+		merged.Elapsed = int(time.Since(started).Milliseconds())
+		merged.Final = true
+		if err := enc.Encode(merged); err != nil {
+			return
+		}
+		flusher.Flush()
 	})
 
 	mux.HandleFunc("/discover", func(w http.ResponseWriter, r *http.Request) {
@@ -354,6 +613,35 @@ func RunServer(port int) error {
 		writeJSON(w, SearchPlaylists(q, 4*time.Second))
 	})
 
+	mux.HandleFunc("/artists/search", func(w http.ResponseWriter, r *http.Request) {
+		q := strings.TrimSpace(r.URL.Query().Get("q"))
+		if q == "" {
+			http.Error(w, "missing q", 400)
+			return
+		}
+		writeJSON(w, SearchArtists(q, 4*time.Second))
+	})
+
+	mux.HandleFunc("/artist/songs", func(w http.ResponseWriter, r *http.Request) {
+		src := r.URL.Query().Get("source")
+		id := r.URL.Query().Get("id")
+		name := r.URL.Query().Get("name")
+		if src == "" || (id == "" && name == "") {
+			http.Error(w, "missing source or id", 400)
+			return
+		}
+		writeJSON(w, ArtistSongs(src, id, name))
+	})
+
+	mux.HandleFunc("/albums/search", func(w http.ResponseWriter, r *http.Request) {
+		q := strings.TrimSpace(r.URL.Query().Get("q"))
+		if q == "" {
+			http.Error(w, "missing q", 400)
+			return
+		}
+		writeJSON(w, SearchAlbums(q, 4*time.Second))
+	})
+
 	mux.HandleFunc("/playlist/songs", func(w http.ResponseWriter, r *http.Request) {
 		src := r.URL.Query().Get("source")
 		id := r.URL.Query().Get("id")
@@ -362,11 +650,15 @@ func RunServer(port int) error {
 			return
 		}
 		// kind=chart routes to the chart endpoint; charts and playlists are
-		// distinct APIs on every platform.
+		// distinct APIs on every platform. kind=album uses the album endpoint,
+		// which also takes a different id shape on QQ (album mid).
 		var songs []Song
-		if r.URL.Query().Get("kind") == "chart" {
+		switch r.URL.Query().Get("kind") {
+		case "chart":
 			songs = TopListSongs(src, id)
-		} else {
+		case "album":
+			songs = AlbumSongs(src, id)
+		default:
 			songs = PlaylistSongs(src, id)
 		}
 		if songs == nil {
@@ -824,6 +1116,13 @@ func isPrivateHost(host string) bool {
 func writeJSON(w http.ResponseWriter, v any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	_ = json.NewEncoder(w).Encode(v)
+}
+
+// writeLine emits one NDJSON line and pushes it to the client.
+func writeLine(w http.ResponseWriter, f http.Flusher, v any) {
+	if err := json.NewEncoder(w).Encode(v); err == nil {
+		f.Flush()
+	}
 }
 
 // Main is the entry point used by the desktop/Android binary.

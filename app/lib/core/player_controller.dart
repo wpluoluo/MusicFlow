@@ -19,7 +19,7 @@ import 'models.dart';
 /// Owns playback. Resolving a track goes through the engine, which will fall
 /// back to other platforms when the current source is dead.
 class PlayerController extends ChangeNotifier {
-  PlayerController(this._engine) {
+  PlayerController(this._engine, {AudioPlayer? player}) : _injected = player {
     // Creating the mpv player is best-effort: it throws if media_kit was not
     // initialised, and a failure here must not take down the whole controller.
     if (!kIsWeb && (Platform.isWindows || Platform.isLinux || Platform.isMacOS)) {
@@ -132,9 +132,14 @@ class PlayerController extends ChangeNotifier {
 
   bool get isDesktopAudio =>
       !kIsWeb && (Platform.isWindows || Platform.isLinux || Platform.isMacOS);
-  late final AudioPlayer _player = AudioPlayer(
-    audioPipeline: AudioPipeline(androidAudioEffects: _androidEffects),
-  );
+
+  /// Overridden by tests: a fake player keeps the state machine testable
+  /// without a platform audio backend. Production always leaves this null.
+  final AudioPlayer? _injected;
+  late final AudioPlayer _player = _injected ??
+      AudioPlayer(
+        audioPipeline: AudioPipeline(androidAudioEffects: _androidEffects),
+      );
 
   List<AndroidAudioEffect> get _androidEffects =>
       defaultTargetPlatform == TargetPlatform.android ? [_androidEqualizer] : const [];
@@ -203,17 +208,36 @@ class PlayerController extends ChangeNotifier {
     await _loadCurrent(autoPlay: true);
   }
 
+  /// Increments per load so a slow resolve of an earlier track cannot land
+  /// after a newer one and replace the audio (and the published state) of the
+  /// song the user actually picked.
+  int _loadSeq = 0;
+
   Future<void> _loadCurrent({bool autoPlay = false}) async {
     final song = currentSong;
     if (song == null) return;
+    final seq = ++_loadSeq;
     _resolving = true;
     _error = null;
+    // Drop the previous track's resolution immediately: it belongs to a
+    // different song, and keeping it made the bar show one track's state while
+    // the queue had already moved on.
+    _current = null;
     _notify();
     try {
       final resolved = await _engine.resolveWithRetry(song);
-      _error = null;
-      _current = resolved;
+      // Another load started while this one was resolving: its track is the
+      // one the user wants, so this answer is discarded before it touches the
+      // player. Without the check a slow first tap could stop or replace the
+      // second one after it had already started playing.
+      if (_disposed || seq != _loadSeq) return;
       await _player.setUrl(resolved.url);
+      if (_disposed || seq != _loadSeq) return;
+      _error = null;
+      // Only publish the resolved track once the audio is actually loaded:
+      // assigning before setUrl left _current pointing at a URL the player
+      // never received, so a later play press replayed the previous track.
+      _current = resolved;
       unawaited(_loadBeats(song));
       // New source: allow its completion to be handled once.
       _completedFor = null;
@@ -224,15 +248,39 @@ class PlayerController extends ChangeNotifier {
         unawaited(_engine.startDownload(song).catchError((_) => ''));
       }
     } on EngineException catch (e) {
+      if (_disposed || seq != _loadSeq) return;
       // Do not auto-advance past a track that could not be resolved: silently
       // skipping is what made playback look like it ignored the song.
       _error = '这首歌暂时无法播放：${e.message}';
+      await _releaseAudio();
     } catch (e) {
+      if (_disposed || seq != _loadSeq) return;
       _error = '播放失败: $e';
+      await _releaseAudio();
     } finally {
-      _resolving = false;
-      _notify();
+      if (seq == _loadSeq) {
+        _resolving = false;
+        _notify();
+      }
     }
+  }
+
+  /// Stops the audio when a track cannot be loaded.
+  ///
+  /// Without this the previous track kept playing under the new track's title,
+  /// so the bar said one thing and the speakers did another.
+  Future<void> _releaseAudio() async {
+    _current = null;
+    _completedFor = null;
+    try {
+      await _player.stop();
+    } catch (_) {
+      // Stopping a player that never loaded anything is not an error.
+    }
+    await _beatSub?.cancel();
+    _beatSub = null;
+    _beatGrid = null;
+    pulse.value = 0;
   }
 
   /// Attaches the precomputed rhythm for [song], if the engine has it.
@@ -275,6 +323,9 @@ class PlayerController extends ChangeNotifier {
     if (_player.playing) {
       await _player.pause();
     } else if (_current == null) {
+      // A resolve is already in flight for this track; a second one would race
+      // it and leave two loads interleaved.
+      if (_resolving) return;
       await _loadCurrent(autoPlay: true);
     } else {
       // Deliberately not awaited: this future resolves when playback finishes, so

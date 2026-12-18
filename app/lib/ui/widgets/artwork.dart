@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
 
 import '../../core/artwork_url.dart';
+import '../../core/engine_port.dart';
 import 'vinyl_disc.dart';
 
 /// Album artwork with a guaranteed visual result.
@@ -100,7 +101,7 @@ class _ArtworkState extends State<Artwork> {
     final name = widget.seed.trim();
     if (name.isEmpty) return;
     try {
-      final uri = Uri.parse('http://127.0.0.1:7788/cover/lookup').replace(
+      final uri = Uri.parse('$engineBase/cover/lookup').replace(
         queryParameters: {'name': name, 'artist': widget.artist},
       );
       final r = await http.get(uri).timeout(const Duration(seconds: 8));

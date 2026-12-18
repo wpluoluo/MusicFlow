@@ -239,7 +239,10 @@ func StartDownload(req DownloadRequest) string {
 			job.Error = res.Error
 		}
 		job.Finished = time.Now().UnixMilli()
-		pruneJobs()
+		// pruneJobsLocked, not pruneJobs: this goroutine already holds jobsMu,
+		// and Go mutexes are not re-entrant, so the locking wrapper deadlocked
+		// here and the job never left "running".
+		pruneJobsLocked()
 	}()
 	return id
 }
@@ -251,6 +254,11 @@ const maxJobs = 200
 func pruneJobs() {
 	jobsMu.Lock()
 	defer jobsMu.Unlock()
+	pruneJobsLocked()
+}
+
+// pruneJobsLocked drops finished jobs past the cap. Callers must hold jobsMu.
+func pruneJobsLocked() {
 	if len(jobs) <= maxJobs {
 		return
 	}

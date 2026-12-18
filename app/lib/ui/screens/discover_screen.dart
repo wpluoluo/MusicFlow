@@ -1315,7 +1315,6 @@ class _SearchOverlayState extends State<_SearchOverlay> {
               ],
             ),
           ),
-          const Divider(height: 1),
           Expanded(
             child: widget.query.isEmpty
                 ? _suggestions(scheme)

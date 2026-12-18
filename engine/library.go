@@ -173,8 +173,23 @@ func CreatePlaylist(name string) UserPlaylist {
 	defer libMu.Unlock()
 	lib := loadLibraryLocked()
 	now := time.Now().UnixMilli()
+	// The id is timestamp plus a counter, and the first matching id is the one
+	// every later call edits. Deleting a playlist shrank the counter, so
+	// create/delete/create inside one second minted an id another playlist
+	// still held and edits went to the wrong one. Skip ids that are taken.
+	used := make(map[string]bool, len(lib.Playlists))
+	for _, existing := range lib.Playlists {
+		used[existing.ID] = true
+	}
+	prefix := "pl-" + time.Now().Format("20060102150405") + "-"
+	id := ""
+	for n := len(lib.Playlists) + 1; ; n++ {
+		if id = prefix + itoa(n); !used[id] {
+			break
+		}
+	}
 	p := UserPlaylist{
-		ID:        "pl-" + time.Now().Format("20060102150405") + "-" + itoa(len(lib.Playlists)+1),
+		ID:        id,
 		Name:      strings.TrimSpace(name),
 		CreatedAt: now, UpdatedAt: now,
 		Tracks: []PlaylistTrack{},
@@ -351,12 +366,17 @@ func RecordPlay(song Song) {
 
 // key gives a stable identity for a track across the library.
 func (s Song) key() string {
-	// Only the primary source participates: the joined source list varies with
-	// which platforms responded, which made the same track look different and
-	// allowed duplicate entries in playlists.
-	primary := s.Source
-	if i := strings.Index(primary, ","); i > 0 {
-		primary = primary[:i]
+	// Owner, not the joined source list: the list is sorted and varies with
+	// which platforms answered, so using it made the same track look different
+	// between searches and let duplicates into playlists. It also has to match
+	// the client's key, which uses owner — /beats and playlist membership are
+	// looked up by it from the other side.
+	primary := strings.TrimSpace(s.Owner)
+	if primary == "" {
+		primary = s.Source
+		if i := strings.Index(primary, ","); i > 0 {
+			primary = primary[:i]
+		}
 	}
 	return primary + "|" + s.ID + "|" + s.Name
 }
@@ -404,13 +424,15 @@ func ScanLocal(dir string) []LocalTrack {
 
 func DeleteLocal(path string) bool {
 	dir := defaultDownloadDir()
-	// Refuse to delete outside the download directory.
+	// Refuse to delete outside the download directory. The separator matters:
+	// a plain prefix test let "/music/downloads-evil/x.mp3" pass for
+	// "/music/downloads" and deleted files outside the folder.
 	absDir, err1 := filepath.Abs(dir)
 	absPath, err2 := filepath.Abs(path)
 	if err1 != nil || err2 != nil {
 		return false
 	}
-	if !strings.HasPrefix(absPath, absDir) {
+	if absPath != absDir && !strings.HasPrefix(absPath, absDir+string(os.PathSeparator)) {
 		return false
 	}
 	if err := os.Remove(absPath); err != nil {

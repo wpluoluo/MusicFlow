@@ -169,9 +169,25 @@ func newTransport() *http.Transport {
 	}
 }
 
-// newHTTPClient returns a client using the shared transport.
+// sharedTransport is built once and reused by every internal client.
+//
+// Building a transport per request meant a fresh connection pool each time: a
+// search fans out to five platforms and a scroll can trigger that repeatedly,
+// so connections were opened and then abandoned instead of being reused.
+var (
+	transportOnce sync.Once
+	outbound      *http.Transport
+)
+
+func sharedTransport() *http.Transport {
+	transportOnce.Do(func() { outbound = newTransport() })
+	return outbound
+}
+
+// newHTTPClient returns a client using the shared transport. Only the timeout
+// differs between callers.
 func newHTTPClient(timeout time.Duration) *http.Client {
-	return &http.Client{Timeout: timeout, Transport: newTransport()}
+	return &http.Client{Timeout: timeout, Transport: sharedTransport()}
 }
 
 // InstallGlobalTransport routes every HTTP client in the process through the
@@ -180,7 +196,7 @@ func newHTTPClient(timeout time.Duration) *http.Client {
 // Must run before any request is made. Clients that supply their own Transport
 // keep it; the point is to catch the many that do not.
 func InstallGlobalTransport() {
-	http.DefaultTransport = newTransport()
+	http.DefaultTransport = sharedTransport()
 	http.DefaultClient = &http.Client{Transport: http.DefaultTransport}
 }
 

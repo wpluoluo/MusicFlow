@@ -13,6 +13,7 @@ import 'core/car_audio_service.dart';
 import 'core/player_controller.dart';
 import 'core/settings_store.dart';
 import 'core/theme_store.dart';
+import 'core/update_service.dart';
 import 'ui/screens/root_shell.dart';
 import 'ui/widgets/player_shortcuts.dart';
 
@@ -80,6 +81,7 @@ class _MusicFlowAppState extends State<MusicFlowApp> {
         ChangeNotifierProvider(create: (_) => LibraryStore(widget.engine)),
         ChangeNotifierProvider(create: (_) => DesktopNav()),
         ChangeNotifierProvider<PlayerController>.value(value: _player),
+        ChangeNotifierProvider(create: (_) => UpdateService()..start()),
       ],
       child: Consumer2<ThemeStore, SettingsStore>(
         builder: (context, themes, settings, _) {

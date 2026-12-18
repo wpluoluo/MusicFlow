@@ -47,7 +47,7 @@ class _NowPlayingScreenState extends State<NowPlayingScreen> {
     if (song == null) {
       return Scaffold(appBar: AppBar(), body: const SizedBox.shrink());
     }
-    _syncAccent(song.cover, song.sources.first);
+    _syncAccent(song.cover, song.primarySource);
     final wide = isDesktopLayout(context);
 
     final art = _artPanel(song, scheme, pl.playing, wide);
@@ -77,7 +77,7 @@ class _NowPlayingScreenState extends State<NowPlayingScreen> {
                   radius: 0,
                   seed: song.name,
                   artist: song.artist,
-                  source: song.sources.first,
+                  source: song.primarySource,
                   icon: Icons.music_note_rounded,
                   iconScale: 0,
                 ),
@@ -212,7 +212,7 @@ class _NowPlayingScreenState extends State<NowPlayingScreen> {
               radius: wide ? 24 : 28,
               seed: song.name,
               artist: song.artist,
-              source: song.sources.first,
+              source: song.primarySource,
               playing: playing,
               iconScale: 0.22,
             ),

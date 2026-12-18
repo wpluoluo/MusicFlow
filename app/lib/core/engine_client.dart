@@ -6,15 +6,20 @@ import 'package:path_provider/path_provider.dart';
 import 'package:http/http.dart' as http;
 
 import 'models.dart';
+import 'engine_port.dart';
 
 /// Talks to the local Go engine over loopback HTTP.
 ///
 /// The same engine binary runs on phone and desktop, so search and discovery
 /// behave identically everywhere and the UI never branches by platform.
 class EngineClient {
-  EngineClient({this.port = 7788});
+  /// [port] defaults to whatever the launcher chose for this launch. Tests pass
+  /// a dead port (1) so nothing real is reached.
+  EngineClient({int? port}) : port = port ?? enginePort;
 
-  final int port;
+  /// Mutable because Android may have to move off a port held by an engine it
+  /// cannot stop; see [ensureRunning].
+  int port;
   static const _readTimeout = Duration(seconds: 25);
 
   Uri _uri(String path, [Map<String, String>? q]) =>
@@ -32,26 +37,80 @@ class EngineClient {
     return jsonDecode(utf8.decode(r.bodyBytes));
   }
 
-  Future<bool> health() async {
+  Future<bool> health() async => await _healthInfo() != null;
+
+  /// Parsed `/health` body, or null when nothing is listening.
+  Future<Map<String, dynamic>?> _healthInfo() async {
     try {
       final r = await http.get(_uri('/health')).timeout(const Duration(seconds: 2));
-      return r.statusCode == 200;
+      if (r.statusCode != 200) return null;
+      final raw = jsonDecode(utf8.decode(r.bodyBytes));
+      return raw is Map<String, dynamic> ? raw : <String, dynamic>{};
     } catch (_) {
-      return false;
+      return null;
     }
   }
 
   /// Searches all platforms, or only [sources] when provided.
+  ///
+  /// [page] is 1-based. Page 1 is what the first search shows; later pages are
+  /// fetched while the user scrolls, so the list stays instant without capping
+  /// how far it can go.
   Future<SearchResult> search(String query,
       {Duration timeout = const Duration(seconds: 4),
-      List<String>? sources}) async {
+      List<String>? sources,
+      int page = 1}) async {
     final raw = await _get('/search', {
       'q': query,
       'timeout': '${timeout.inSeconds}s',
       if (sources != null && sources.isNotEmpty) 'sources': sources.join(','),
+      if (page > 1) 'page': '$page',
     });
     return SearchResult.fromJson(
         raw is Map<String, dynamic> ? raw : <String, dynamic>{});
+  }
+
+  /// Searches the way [search] does, but yields a result every time another
+  /// platform answers instead of waiting for the slowest one.
+  ///
+  /// The engine streams one JSON object per line; the first usually lands in a
+  /// few hundred milliseconds while a lagging platform can take seconds to
+  /// give up. Callers redraw from each snapshot, so rows appear progressively.
+  ///
+  /// A failure mid-stream ends the iteration without throwing: the snapshots
+  /// already delivered are still worth showing, and the caller can tell a
+  /// truncated stream from a complete one by whether it saw `hasMore`/final.
+  Stream<SearchResult> searchStreamed(String query,
+      {Duration timeout = const Duration(seconds: 4),
+      List<String>? sources,
+      int page = 1}) async* {
+    final uri = _uri('/search/stream', {
+      'q': query,
+      'timeout': '${timeout.inSeconds}s',
+      if (sources != null && sources.isNotEmpty) 'sources': sources.join(','),
+      if (page > 1) 'page': '$page',
+    });
+    final client = http.Client();
+    try {
+      final req = http.Request('GET', uri);
+      final resp = await client.send(req).timeout(_readTimeout);
+      if (resp.statusCode != 200) {
+        throw EngineException('请求失败 (HTTP ${resp.statusCode})');
+      }
+      final lines = resp.stream
+          .transform(utf8.decoder)
+          .transform(const LineSplitter());
+      await for (final line in lines) {
+        final trimmed = line.trim();
+        if (trimmed.isEmpty) continue;
+        final raw = jsonDecode(trimmed);
+        if (raw is Map<String, dynamic>) {
+          yield SearchResult.fromJson(raw);
+        }
+      }
+    } finally {
+      client.close();
+    }
   }
 
   Future<List<Playlist>> discover() async => _asList(await _get('/discover'))
@@ -75,16 +134,43 @@ class EngineClient {
           .map((e) => Playlist.fromJson(e as Map<String, dynamic>))
           .toList();
 
-  /// Loads tracks for a playlist, or for a chart when [isChart] is set —
-  /// the two are different endpoints on every platform.
-  Future<List<Song>> playlistSongs(String source, String id, {bool isChart = false}) async =>
+  Future<List<Playlist>> searchAlbums(String query) async =>
+      _asList(await _get('/albums/search', {'q': query}))
+          .map((e) => Playlist.fromJson(e as Map<String, dynamic>))
+          .toList();
+
+  Future<List<Artist>> searchArtists(String query) async =>
+      _asList(await _get('/artists/search', {'q': query}))
+          .map((e) => Artist.fromJson(e as Map<String, dynamic>))
+          .toList();
+
+  /// Loads an artist's songs on one platform. [name] is only used by platforms
+  /// that cannot look songs up by artist id.
+  Future<List<Song>> artistSongs(String source, String id, {String name = ''}) async =>
+      _asList(await _get('/artist/songs', {
+        'source': source,
+        'id': id,
+        if (name.isNotEmpty) 'name': name,
+      }))
+          .map((e) => Song.fromJson(e as Map<String, dynamic>))
+          .toList();
+
+  /// Loads tracks for a playlist, or for a chart / album when one of those is
+  /// set — they are different endpoints on every platform.
+  Future<List<Song>> playlistSongs(String source, String id,
+          {bool isChart = false, bool isAlbum = false}) async =>
       _asList(await _get('/playlist/songs', {
         'source': source,
         'id': id,
         if (isChart) 'kind': 'chart',
+        if (isAlbum) 'kind': 'album',
       }))
           .map((e) => Song.fromJson(e as Map<String, dynamic>))
           .toList();
+
+  /// Loads the tracks of an album.
+  Future<List<Song>> albumSongs(String source, String id) =>
+      playlistSongs(source, id, isAlbum: true);
 
   /// Builds a roaming queue from the local listening profile.
   /// mode: mixed | familiar | discover | recent
@@ -306,9 +392,29 @@ class EngineClient {
   }
 
   /// Starts the bundled engine when nothing is listening yet.
+  ///
+  /// On Android there is no launcher process to reap an engine left behind by
+  /// an earlier install: it keeps the old port and the old code, and adopting
+  /// it made the new UI run against stale search code. The health identity now
+  /// says which file that engine came from; a different path (or no identity
+  /// fields at all) means an old engine, so it is stopped before starting the
+  /// bundled one. If it cannot be stopped the app moves to a free port rather
+  /// than silently talking to the old process.
   Future<void> ensureRunning({String? executablePath}) async {
-    if (await health()) return;
     final exe = executablePath ?? await _defaultExecutable();
+    final info = await _healthInfo();
+    if (info != null) {
+      final stale = Platform.isAndroid && !isCurrentEngineInfo(info, exe);
+      if (!stale) return;
+      await _stopStaleEngine(info);
+      if (!await _waitPortFree()) {
+        final free = await _freePort();
+        if (free != null) {
+          port = free;
+          overrideEnginePort(free);
+        }
+      }
+    }
     if (exe == null) {
       lastStartError = '找不到引擎文件';
       return;
@@ -317,7 +423,7 @@ class EngineClient {
       // On Android the engine has no usable home directory: os.UserHomeDir
       // fails and the only fallback is the read-only native library folder,
       // where every save would be rejected. Point it at app storage explicitly.
-      final env = <String, String>{};
+      final env = <String, String>{'MUSICFLOW_PORT': '$port'};
       if (Platform.isAndroid) {
         final base = await _androidDataDir();
         if (base != null) {
@@ -338,7 +444,7 @@ class EngineClient {
         exe,
         const [],
         mode: ProcessStartMode.detached,
-        environment: env.isEmpty ? null : env,
+        environment: env,
       );
     } catch (e) {
       lastStartError = '启动引擎失败：$e';
@@ -346,12 +452,51 @@ class EngineClient {
     }
     for (var i = 0; i < 80; i++) {
       await Future.delayed(const Duration(milliseconds: 150));
-      if (await health()) {
+      final info = await _healthInfo();
+      if (info != null && (!Platform.isAndroid || isCurrentEngineInfo(info, exe))) {
         lastStartError = null;
         return;
       }
     }
     lastStartError = '引擎已启动但未响应，可能被系统限制';
+  }
+
+  /// Stops the engine [info] describes. Older builds do not report a pid, so
+  /// the Android side also scans for any process of ours running the engine
+  /// library.
+  Future<void> _stopStaleEngine(Map<String, dynamic> info) async {
+    final reportedPid = info['pid'];
+    if (reportedPid is int && reportedPid > 0 && reportedPid != pid) {
+      try {
+        Process.killPid(reportedPid, ProcessSignal.sigkill);
+      } catch (_) {}
+    }
+    if (Platform.isAndroid) {
+      try {
+        await const MethodChannel('musicflow/native').invokeMethod<int>('killEngines');
+      } catch (_) {}
+    }
+  }
+
+  /// Waits until nothing answers on our port any more.
+  Future<bool> _waitPortFree() async {
+    for (var i = 0; i < 20; i++) {
+      await Future.delayed(const Duration(milliseconds: 100));
+      if (await _healthInfo() == null) return true;
+    }
+    return false;
+  }
+
+  /// Asks the OS for a free loopback port.
+  Future<int?> _freePort() async {
+    try {
+      final s = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+      final p = s.port;
+      await s.close();
+      return p;
+    } catch (_) {
+      return null;
+    }
   }
 
   /// Why the last startup attempt failed, for the error screen.
@@ -415,4 +560,16 @@ class EngineException implements Exception {
   final String message;
   @override
   String toString() => message;
+}
+
+/// Whether a `/health` body describes the engine at [exe].
+///
+/// Android reinstalls place the native library under a new `/data/app/...`
+/// directory, so an engine answering from any other path is a build left
+/// behind by an earlier install and still running the old code. A body with no
+/// `app` field predates the identity fields altogether and is stale too.
+bool isCurrentEngineInfo(Map<String, dynamic> info, String? exe) {
+  if (info['app'] != 'musicflow-engine') return false;
+  if (exe == null || exe.isEmpty) return true;
+  return info['exe']?.toString() == exe;
 }

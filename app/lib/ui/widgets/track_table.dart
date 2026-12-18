@@ -105,7 +105,7 @@ class TrackTable extends StatelessWidget {
             radius: 6,
             seed: song.name,
             artist: song.artist,
-            source: song.sources.first,
+            source: song.primarySource,
             playing: isCurrent && player.playing,
           ),
           const SizedBox(width: 10),

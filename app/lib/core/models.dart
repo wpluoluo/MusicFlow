@@ -12,6 +12,13 @@ class Song {
   final int bitrate;
   final bool isVip;
 
+  /// The one platform [id] actually belongs to.
+  ///
+  /// [source] becomes a comma-joined list after the engine merges identical
+  /// tracks, and the id means nothing on the other platforms — passing
+  /// netease's id to kuwo's download endpoint returned a different song.
+  final String owner;
+
   Song({
     required this.id,
     required this.name,
@@ -22,6 +29,7 @@ class Song {
     required this.cover,
     required this.bitrate,
     required this.isVip,
+    this.owner = '',
   });
 
   factory Song.fromJson(Map<String, dynamic> j) => Song(
@@ -34,6 +42,7 @@ class Song {
         cover: (j['cover'] ?? '').toString(),
         bitrate: (j['bitrate'] ?? 0) as int,
         isVip: j['isVip'] == true,
+        owner: (j['owner'] ?? '').toString(),
       );
 
   Map<String, dynamic> toJson() => {
@@ -46,10 +55,21 @@ class Song {
         'cover': cover,
         'bitrate': bitrate,
         'isVip': isVip,
+        if (owner.isNotEmpty) 'owner': owner,
       };
 
   List<String> get sources =>
       source.split(',').map((e) => e.trim()).where((e) => e.isNotEmpty).toList();
+
+  /// First credited platform, or empty when [source] carries none.
+  ///
+  /// Widgets size artwork and pick headers from this. A row restored from an
+  /// old library or an edited backup can have an empty source; `sources.first`
+  /// threw a StateError there and took the whole page down with it.
+  String get primarySource {
+    final list = sources;
+    return list.isEmpty ? '' : list.first;
+  }
 
   String get durationText {
     if (duration <= 0) return '--:--';
@@ -60,11 +80,15 @@ class Song {
 
   /// Stable identity for "is this the track now playing" checks.
   ///
-  /// Only the first (primary) source participates: the full source list changes
-  /// depending on which platforms responded to a given search, so using it made
-  /// the same track look like a different one between searches.
+  /// The platform that owns [id] participates, not the whole source list: that
+  /// list changes depending on which platforms answered this time, so using it
+  /// made the same track look like a different one between searches. [owner] is
+  /// fixed once the row is built, and falls back to the first source for rows
+  /// saved before it existed.
   String get key {
-    final primary = sources.isEmpty ? source : sources.first;
+    final primary = owner.isNotEmpty
+        ? owner
+        : (sources.isEmpty ? source : sources.first);
     return '$primary|$id|$name';
   }
 }
@@ -76,12 +100,23 @@ class SearchResult {
   final List<String> failedSources;
   final List<String> timedOutSources;
 
+  /// 1-based page this response covers, and whether the engine has more.
+  final int page;
+  final bool hasMore;
+
+  /// Whether this is the last snapshot of a streamed search. A plain
+  /// (non-streamed) response is complete on arrival, so it is not used there.
+  final bool finalSnapshot;
+
   SearchResult({
     required this.query,
     required this.elapsedMs,
     required this.songs,
     required this.failedSources,
     required this.timedOutSources,
+    this.page = 1,
+    this.hasMore = false,
+    this.finalSnapshot = false,
   });
 
   factory SearchResult.fromJson(Map<String, dynamic> j) => SearchResult(
@@ -92,6 +127,9 @@ class SearchResult {
             .toList(),
         failedSources: _list(j['failedSources']).map((e) => e.toString()).toList(),
         timedOutSources: _list(j['timedOutSources']).map((e) => e.toString()).toList(),
+        page: (j['page'] ?? 1) as int,
+        hasMore: j['hasMore'] == true,
+        finalSnapshot: j['final'] == true,
       );
 }
 
@@ -132,6 +170,71 @@ class Playlist {
     if (playCount >= 100000000) return '${(playCount / 100000000).toStringAsFixed(1)}亿';
     if (playCount >= 10000) return '${(playCount / 10000).toStringAsFixed(1)}万';
     return playCount.toString();
+  }
+}
+
+/// One platform's handle for an artist, so the client can fall back to another
+/// platform when the primary one has no catalogue for them.
+class ArtistRef {
+  final String source;
+  final String id;
+
+  ArtistRef({required this.source, required this.id});
+
+  factory ArtistRef.fromJson(Map<String, dynamic> j) => ArtistRef(
+        source: (j['source'] ?? '').toString(),
+        id: (j['id'] ?? '').toString(),
+      );
+}
+
+class Artist {
+  final String id;
+  final String name;
+  final String cover;
+  final int songCount;
+  final int albumCount;
+  final String alias;
+  final String desc;
+  final String source;
+  final List<ArtistRef> platforms;
+
+  Artist({
+    required this.id,
+    required this.name,
+    required this.cover,
+    required this.songCount,
+    required this.albumCount,
+    required this.alias,
+    required this.desc,
+    required this.source,
+    required this.platforms,
+  });
+
+  factory Artist.fromJson(Map<String, dynamic> j) => Artist(
+        id: (j['id'] ?? '').toString(),
+        name: (j['name'] ?? '').toString(),
+        cover: (j['cover'] ?? '').toString(),
+        songCount: (j['songCount'] ?? 0) as int,
+        albumCount: (j['albumCount'] ?? 0) as int,
+        alias: (j['alias'] ?? '').toString(),
+        desc: (j['desc'] ?? '').toString(),
+        source: (j['source'] ?? '').toString(),
+        platforms: _list(j['platforms'])
+            .map((e) => ArtistRef.fromJson(e as Map<String, dynamic>))
+            .toList(),
+      );
+
+  /// Every platform this artist is known on, primary first.
+  List<ArtistRef> get allRefs {
+    final out = <ArtistRef>[];
+    if (source.isNotEmpty && id.isNotEmpty) {
+      out.add(ArtistRef(source: source, id: id));
+    }
+    for (final r in platforms) {
+      final dup = out.any((e) => e.source == r.source && e.id == r.id);
+      if (!dup && r.source.isNotEmpty && r.id.isNotEmpty) out.add(r);
+    }
+    return out;
   }
 }
 

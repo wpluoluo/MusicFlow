@@ -65,6 +65,7 @@ enum PaneKind {
   recent,
   playlist,
   chart,
+  album,
   localList,
   localMusic,
   settings,

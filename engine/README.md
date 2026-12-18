@@ -14,7 +14,9 @@ without touching any of that, and the same binary serves desktop and Android.
 
 | File | Responsibility |
 | --- | --- |
-| `engine.go` | Route table, server setup, diagnostics |
+| `engine.go` | Route table, server setup, diagnostics, streaming search merge |
+| `wide_search.go` | Per-platform wide search for songs, artists and albums |
+| `rank.go` | Query relevance scoring and deterministic result ordering |
 | `netx.go` | HTTP transport, DNS resolver, embedded CA bundle |
 | `library.go` | Playlists, likes, history, taste profile |
 | `portable.go` | Export/import bundle format |
@@ -32,7 +34,7 @@ All optional; sensible defaults apply.
 
 | Variable | Meaning |
 | --- | --- |
-| `MUSICFLOW_PORT` | Listen port, default 7788 |
+| `MUSICFLOW_PORT` | Listen port, default 7788. The launcher picks it: an engine left by an earlier build is stopped, and a port owned by anything else is left alone and a free one is used instead. |
 | `MUSICFLOW_LIBRARY` | Path to `library.json` |
 | `MUSICFLOW_DOWNLOAD_DIR` | Where downloads land |
 | `MUSICFLOW_BACKUP_DIR` | Where backups land |
@@ -43,14 +45,37 @@ All optional; sensible defaults apply.
 
 ## Endpoints
 
-`/health`, `/diag`, `/search`, `/discover`, `/toplists`, `/hot`,
-`/keywords`, `/resolve`, `/roam`, `/taste`, `/library`,
+`/health`, `/diag`, `/search`, `/search/stream`, `/discover`, `/toplists`,
+`/hot`, `/keywords`, `/resolve`, `/roam`, `/taste`, `/library`,
 `/library/export|import|backups|save-backup|read-backup`, `/playlist/*`,
+`/playlists/search`, `/albums/search`, `/artists/search`, `/artist/songs`,
 `/like`, `/history`, `/download`, `/local`, `/cover`, `/cache/clear`,
 `/settings`.
 
+`/playlist/songs` takes `kind=chart` for charts and `kind=album` for albums:
+charts, playlists and albums are three different endpoints on every platform.
+
+`/search` takes `q` and an optional 1-based `page` (default 1, up to 12). Each
+page is one request per platform, so the client can keep the first page instant
+and fetch deeper pages only when the user scrolls. The response carries `page`
+and `hasMore`; `hasMore` is true while any platform filled its page, which is
+how a short page is told apart from a platform that ran out of matches.
+
+`/search/stream` is the same search as NDJSON: one merged snapshot per line as
+each platform answers, flushed immediately, ending with `final: true`. Rows are
+ranked by how well they answer the query (title exact > prefix > contains >
+artist > album, with an artist-search override so searching a singer lists that
+singer's songs first), tie-broken by the platform's own result index, platform
+priority, name and id. A late source's match is therefore inserted at its ranked
+position and the order never depends on which source answered first.
+
 `/diag` exists so a failure explains itself: it reports DNS, an outbound HTTPS
 probe and the data paths in one call.
+
+`/health` reports `app`, `pid` and `exe` alongside `ok` and `sources`. The
+launcher uses them to tell this engine apart from an unrelated program that
+happens to own the port, and from an engine left by an earlier build — adopting
+one of those is what made a new UI call routes its engine did not have.
 
 ## Build
 

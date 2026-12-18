@@ -23,6 +23,7 @@ class PlaylistDetailScreen extends StatefulWidget {
     required this.name,
     this.cover = '',
     this.isTopList = false,
+    this.isAlbum = false,
     this.embedded = false,
     this.localPlaylistId,
     this.localTracks,
@@ -33,6 +34,7 @@ class PlaylistDetailScreen extends StatefulWidget {
   final String name;
   final String cover;
   final bool isTopList;
+  final bool isAlbum;
   final bool embedded;
   final String? localPlaylistId;
   final List<Song>? localTracks;
@@ -96,6 +98,7 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
             widget.source ?? '',
             widget.id ?? '',
             isChart: widget.isTopList,
+            isAlbum: widget.isAlbum,
           );
       if (mounted) setState(() => _songs = songs);
     } catch (e) {
@@ -195,7 +198,9 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
               lookup: widget.localPlaylistId == null,
               icon: widget.isTopList
                   ? Icons.leaderboard_rounded
-                  : Icons.queue_music_rounded,
+                  : widget.isAlbum
+                      ? Icons.album_rounded
+                      : Icons.queue_music_rounded,
             ),
           ),
           const SizedBox(width: 24),
@@ -205,7 +210,11 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
               mainAxisAlignment: MainAxisAlignment.end,
               children: [
                 Text(
-                  widget.isTopList ? '排行榜' : '歌单',
+                  widget.isTopList
+                      ? '排行榜'
+                      : widget.isAlbum
+                          ? '专辑'
+                          : '歌单',
                   style: TextStyle(
                     fontSize: 11,
                     fontWeight: FontWeight.w700,

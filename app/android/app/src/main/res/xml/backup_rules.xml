@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Auto Backup for Android 11 and older.
+
+     Only the library (playlists, likes, history) and preferences are backed
+     up. Downloaded songs and backup files can be hundreds of megabytes and
+     would exceed the 25 MB Auto Backup quota, which fails the whole backup
+     instead of just skipping those files. -->
+<full-backup-content>
+    <include domain="file" path="library.json"/>
+    <include domain="sharedpref" path="."/>
+</full-backup-content>

@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:window_manager/window_manager.dart';
 
 import 'app_logo.dart';
+import 'update_banner.dart';
 
 /// Custom title bar for the frameless desktop window.
 ///
@@ -44,6 +45,9 @@ class WindowTitleBar extends StatelessWidget {
               ),
             ),
             const Spacer(),
+            // Downloaded updates are offered here, in chrome that stays
+            // visible on every page, instead of a modal at startup.
+            const DesktopUpdatePill(),
             _Btn(
               icon: Icons.remove_rounded,
               scheme: scheme,

@@ -38,9 +38,16 @@ func SaveBackupFile(raw []byte) (string, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return "", err
 	}
-	name := fmt.Sprintf("musicflow-backup-%s.json",
-		time.Now().Format("20060102-150405"))
-	path := filepath.Join(dir, name)
+	// The name has one-second resolution; two saves inside the same second
+	// used to write to the same file and the first backup was silently lost.
+	stamp := time.Now().Format("20060102-150405")
+	path := filepath.Join(dir, fmt.Sprintf("musicflow-backup-%s.json", stamp))
+	for n := 2; ; n++ {
+		if _, err := os.Stat(path); os.IsNotExist(err) {
+			break
+		}
+		path = filepath.Join(dir, fmt.Sprintf("musicflow-backup-%s-%d.json", stamp, n))
+	}
 	if err := os.WriteFile(path, raw, 0o644); err != nil {
 		return "", err
 	}

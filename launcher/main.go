@@ -32,7 +32,7 @@ var payload []byte
 // version is the release version of this build, injected with -ldflags
 // "-X main.version=1.2.0" when publishing. The Flutter side reads it from
 // MUSICFLOW_APP_VERSION to compare against GitHub Releases.
-var version = "1.0.1"
+var version = "1.0.2"
 
 // payloadHash names the cache folder, so an updated build unpacks fresh instead
 // of reusing files from an older version.

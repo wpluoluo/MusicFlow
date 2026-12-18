@@ -14,7 +14,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 /// version and the assets carry the installers.
 const updateRepo = 'wpluoluo/MusicFlow';
 const updateApiUrl = 'https://api.github.com/repos/$updateRepo/releases/latest';
-const kFallbackAppVersion = '1.0.1';
+const kFallbackAppVersion = '1.0.2';
 
 enum UpdateTarget { android, windows, other }
 

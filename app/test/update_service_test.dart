@@ -19,10 +19,14 @@ class _StallingClient extends http.BaseClient {
 
   @override
   Future<http.StreamedResponse> send(http.BaseRequest request) async {
-    if (request.url.toString() == updateApiUrl) {
+    final url = request.url.toString();
+    if (url == updateApiUrl) {
       final bytes = utf8.encode(releaseBody);
       return http.StreamedResponse(Stream.value(bytes), 200,
           contentLength: bytes.length);
+    }
+    if (url.endsWith(updateApiUrl)) {
+      return http.StreamedResponse(const Stream.empty(), 404);
     }
     final stalled = StreamController<List<int>>();
     return http.StreamedResponse(stalled.stream, 200, contentLength: 4096);
@@ -89,6 +93,10 @@ void main() {
         headers: {'content-type': 'application/json'},
       );
 
+  // Mirror routes are a prefix plus the full GitHub URL, so both the check and
+  // the download can be recognised by the URL they carry.
+  bool isApi(http.BaseRequest req) => req.url.toString().endsWith(updateApiUrl);
+
   test('normalizeVersion strips the tag prefix', () {
     expect(normalizeVersion('v1.2.0'), '1.2.0');
     expect(normalizeVersion(' V2.0.1 '), '2.0.1');
@@ -129,8 +137,10 @@ void main() {
   test('check downloads a newer release and offers it', () async {
     var downloads = 0;
     final client = MockClient((req) async {
-      if (req.url.toString() == updateApiUrl) {
-        return api(release(digest: 'sha256:$apkSha'));
+      if (isApi(req)) {
+        return req.url.toString() == updateApiUrl
+            ? api(release(digest: 'sha256:$apkSha'))
+            : http.Response('', 404);
       }
       downloads++;
       return http.Response.bytes(apkBytes, 200);
@@ -151,7 +161,11 @@ void main() {
   test('manual check reports up to date without downloading', () async {
     var downloads = 0;
     final client = MockClient((req) async {
-      if (req.url.toString() == updateApiUrl) return api(release(tag: 'v1.0.0'));
+      if (isApi(req)) {
+        return req.url.toString() == updateApiUrl
+            ? api(release(tag: 'v1.0.0'))
+            : http.Response('', 404);
+      }
       downloads++;
       return http.Response.bytes(apkBytes, 200);
     });
@@ -184,8 +198,10 @@ void main() {
       ..writeAsBytesSync(apkBytes);
     var downloads = 0;
     final client = MockClient((req) async {
-      if (req.url.toString() == updateApiUrl) {
-        return api(release(tag: 'v1.3.0'));
+      if (isApi(req)) {
+        return req.url.toString() == updateApiUrl
+            ? api(release(tag: 'v1.3.0'))
+            : http.Response('', 404);
       }
       downloads++;
       return http.Response.bytes(apkBytes, 200);
@@ -301,6 +317,136 @@ void main() {
     await svc.check();
     expect(svc.status, UpdateStatus.ready);
     expect(svc.readyPath!.endsWith('MusicFlow-1.2.0.exe'), isTrue);
+    svc.dispose();
+  });
+
+  const assetUrl = 'https://example.test/MusicFlow-Android.apk';
+
+  test('a blocked GitHub API check succeeds through a mirror', () async {
+    const mirror = 'https://gh-proxy.com/';
+    final assetHits = <String>[];
+    final client = MockClient((req) async {
+      final url = req.url.toString();
+      if (isApi(req)) {
+        if (url == '$mirror$updateApiUrl') {
+          return api(release(digest: 'sha256:$apkSha'));
+        }
+        if (url == updateApiUrl) throw SocketException('blocked');
+        return http.Response('', 404);
+      }
+      assetHits.add(url);
+      if (url == '$mirror$assetUrl') {
+        return http.Response.bytes(apkBytes, 200);
+      }
+      return http.Response('', 403);
+    });
+    final svc = build(client, '1.0.0');
+    await svc.check();
+    expect(svc.status, UpdateStatus.ready);
+    expect(svc.info?.version, '1.2.0');
+    expect(File(svc.readyPath!).readAsBytesSync(), apkBytes);
+    // The download starts on the route the check succeeded with instead of
+    // re-trying direct GitHub first.
+    expect(assetHits.first, '$mirror$assetUrl');
+    svc.dispose();
+  });
+
+  test('a mirror answering a web page does not beat the real release', () async {
+    final client = MockClient((req) async {
+      if (isApi(req)) {
+        if (req.url.toString() == updateApiUrl) {
+          await Future<void>.delayed(const Duration(milliseconds: 30));
+          return api(release(digest: 'sha256:$apkSha'));
+        }
+        return http.Response('<!doctype html><html>镜像首页</html>', 200);
+      }
+      return http.Response.bytes(apkBytes, 200);
+    });
+    final svc = build(client, '1.0.0');
+    await svc.check();
+    expect(svc.status, UpdateStatus.ready);
+    expect(svc.info?.version, '1.2.0');
+    expect(File(svc.readyPath!).readAsBytesSync(), apkBytes);
+    svc.dispose();
+  });
+
+  test('a failed download route falls over to the next mirror', () async {
+    final first = '${updateMirrorBases[0]}$assetUrl';
+    final second = '${updateMirrorBases[1]}$assetUrl';
+    final hits = <String>[];
+    final client = MockClient((req) async {
+      if (isApi(req)) {
+        return req.url.toString() == updateApiUrl
+            ? api(release(digest: 'sha256:$apkSha'))
+            : http.Response('', 404);
+      }
+      final url = req.url.toString();
+      hits.add(url);
+      if (url == second) return http.Response.bytes(apkBytes, 200);
+      if (url == first) return http.Response('', 502);
+      return http.Response('', 503);
+    });
+    final svc = build(client, '1.0.0');
+    await svc.check();
+    expect(svc.status, UpdateStatus.ready);
+    expect(File(svc.readyPath!).readAsBytesSync(), apkBytes);
+    expect(hits, [assetUrl, first, second]);
+    svc.dispose();
+  });
+
+  test('a corrupted mirror copy falls over to a good route', () async {
+    final good = '${updateMirrorBases[1]}$assetUrl';
+    final client = MockClient((req) async {
+      if (isApi(req)) {
+        return req.url.toString() == updateApiUrl
+            ? api(release(digest: 'sha256:$apkSha'))
+            : http.Response('', 404);
+      }
+      if (req.url.toString() == good) {
+        return http.Response.bytes(apkBytes, 200);
+      }
+      // Direct GitHub and the first mirror serve a truncated copy.
+      return http.Response.bytes(apkBytes.sublist(1), 200);
+    });
+    final svc = build(client, '1.0.0');
+    await svc.check();
+    expect(svc.status, UpdateStatus.ready);
+    expect(File(svc.readyPath!).readAsBytesSync(), apkBytes);
+    svc.dispose();
+  });
+
+  test('when every download route fails the file is not offered', () async {
+    final client = MockClient((req) async {
+      if (isApi(req)) {
+        return req.url.toString() == updateApiUrl
+            ? api(release(digest: 'sha256:$apkSha'))
+            : http.Response('', 404);
+      }
+      return http.Response('', 502);
+    });
+    final svc = build(client, '1.0.0');
+    await svc.check();
+    expect(svc.status, UpdateStatus.failed);
+    expect(svc.showPrompt, isFalse);
+    expect(svc.readyPath, isNull);
+    expect(svc.error, contains('下载失败（HTTP 502）'));
+    expect(dir.listSync(), isEmpty);
+    svc.dispose();
+  });
+
+  test('a direct GitHub refusal is reported over mirror noise', () async {
+    final client = MockClient((req) async {
+      if (isApi(req)) {
+        return req.url.toString() == updateApiUrl
+            ? http.Response('', 403)
+            : http.Response('', 429);
+      }
+      return http.Response('', 500);
+    });
+    final svc = build(client, '1.0.0');
+    await svc.check(manual: true);
+    expect(svc.status, UpdateStatus.failed);
+    expect(svc.error, 'GitHub 访问受限，请稍后再试');
     svc.dispose();
   });
 }

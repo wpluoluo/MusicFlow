@@ -16,6 +16,51 @@ const updateRepo = 'wpluoluo/MusicFlow';
 const updateApiUrl = 'https://api.github.com/repos/$updateRepo/releases/latest';
 const kFallbackAppVersion = '1.0.2';
 
+/// GitHub 加速镜像，统一按“前缀反代”使用：把完整 GitHub 地址直接拼在镜像地址
+/// 后面，release 查询与安装包下载走同一条规则。
+///
+/// 国内直连 GitHub（尤其 api.github.com）经常握手超时或被重置，因此更新检查
+/// 会同时请求直连与所有镜像、取最先成功的那个；安装包下载先用检查成功的那条
+/// 线路，失败再依次换其它候选。镜像失效、限流或返回自己的网页只算这条线路
+/// 失败，不影响其余候选。
+const updateMirrorBases = <String>[
+  'https://gh-proxy.com/',
+  'https://ghfast.top/',
+  'https://ghproxy.net/',
+  'https://github.moeyy.xyz/',
+  'https://gh-proxy.org/',
+  'https://github.cnxiaobai.com/',
+];
+
+/// A GitHub URL with every route it can be reached through: the original
+/// address first, then each mirror, with [prefer] moved to the front.
+List<({String base, String url})> _routes(String githubUrl,
+    {String prefer = ''}) {
+  final bases = <String>['', ...updateMirrorBases];
+  if (bases.remove(prefer)) bases.insert(0, prefer);
+  return [
+    for (final b in bases) (base: b, url: '$b$githubUrl'),
+  ];
+}
+
+/// Picks which route failure to show when none of the candidates answered: a
+/// real GitHub answer (404/403/HTTP error) explains the most, then a timeout,
+/// then whatever the connections threw.
+Object _pickFetchFailure(Object? direct, List<Object> failures) {
+  if (direct is HttpException) return direct;
+  for (final e in failures) {
+    if (e is HttpException) return e;
+  }
+  if (direct is TimeoutException) return direct;
+  for (final e in failures) {
+    if (e is TimeoutException) return e;
+  }
+  for (final e in failures) {
+    if (e is FormatException) return e;
+  }
+  return direct ?? failures.first;
+}
+
 enum UpdateTarget { android, windows, other }
 
 enum UpdateStatus { idle, checking, upToDate, downloading, ready, failed }
@@ -167,6 +212,12 @@ class UpdateService extends ChangeNotifier {
   Timer? _timer;
   Timer? _firstTimer;
 
+  /// The route the last successful release check used: '' for direct GitHub,
+  /// otherwise one of [updateMirrorBases]. The download starts there so a
+  /// network that needed a mirror for the check does not stall on direct
+  /// GitHub again.
+  String _mirrorBase = '';
+
   UpdateStatus get status => _status;
   UpdateInfo? get info => _info;
   String? get readyPath => _readyPath;
@@ -247,50 +298,100 @@ class UpdateService extends ChangeNotifier {
     }
   }
 
-  /// Fetches the `releases/latest` body, retrying once when the connection is
-  /// dropped mid-flight.
+  /// Fetches the `releases/latest` body from the first route that answers.
   ///
-  /// GitHub's handshake is regularly cut short from some networks: a measured
-  /// first attempt died after 13 s and the next one answered in 2 s. One
-  /// retry turns that from a failed check into a short wait. HTTP error
-  /// answers (403/404/5xx) are answers, not drops, and are not retried.
+  /// Direct GitHub and every mirror are asked at once: in China
+  /// api.github.com is routinely blocked while a mirror answers in a second,
+  /// and waiting on the direct attempt first (with its retry, 40 s at worst)
+  /// left “正在检查更新” spinning long before a mirror was even tried.
   Future<String> _fetchLatestJson() async {
+    final routes = _routes(updateApiUrl);
+    final winner = Completer<String>();
+    final failures = <String, Object>{};
+    var settled = false;
+
+    for (final route in routes) {
+      unawaited(() async {
+        try {
+          final body = await _fetchLatestBody(route.url,
+              direct: route.base.isEmpty, stopped: () => settled);
+          if (settled) return;
+          settled = true;
+          _mirrorBase = route.base;
+          winner.complete(body);
+        } catch (e) {
+          if (settled) return;
+          failures[route.url] = e;
+          if (failures.length == routes.length) {
+            settled = true;
+            winner.completeError(_pickFetchFailure(
+                failures[updateApiUrl], failures.values.toList()));
+          }
+        }
+      }());
+    }
+    return winner.future;
+  }
+
+  /// One route's try at the latest-release JSON. The direct route retries
+  /// once when its connection drops (GitHub's handshake is regularly cut
+  /// short: a measured first attempt died after 13 s and the next one
+  /// answered in 2 s); a mirror gets a single try because a failing one is
+  /// skipped for the others anyway. HTTP error answers are answers, not
+  /// drops, and are not retried.
+  Future<String> _fetchLatestBody(String url,
+      {required bool direct, required bool Function() stopped}) async {
     Object? last;
-    for (var attempt = 0; attempt < 2; attempt++) {
+    final attempts = direct ? 2 : 1;
+    for (var attempt = 0; attempt < attempts; attempt++) {
+      if (stopped()) break;
       try {
-        final req = http.Request('GET', Uri.parse(updateApiUrl));
+        final req = http.Request('GET', Uri.parse(url));
         req.headers['Accept'] = 'application/vnd.github+json';
         req.headers['User-Agent'] = 'MusicFlow-Updater';
         // 10 seconds was routinely hit on a slow route and surfaced as a raw
         // TimeoutException in Settings.
         final resp =
             await _client.send(req).timeout(const Duration(seconds: 20));
-        if (resp.statusCode == 404) {
+        if (direct && resp.statusCode == 404) {
           throw const HttpException('GitHub 上还没有已发布的版本');
         }
-        if (resp.statusCode == 403) {
+        if (direct && resp.statusCode == 403) {
           throw const HttpException('GitHub 访问受限，请稍后再试');
         }
         if (resp.statusCode != 200) {
-          throw HttpException('GitHub 返回 HTTP ${resp.statusCode}');
+          throw HttpException(direct
+              ? 'GitHub 返回 HTTP ${resp.statusCode}'
+              : '更新镜像暂时不可用（HTTP ${resp.statusCode}）');
         }
-        return await resp.stream
+        final body = await resp.stream
             .bytesToString()
             .timeout(const Duration(seconds: 20));
+        // A mirror that cannot reach GitHub often answers 200 with its own
+        // landing page; only a real release object counts as an answer, or
+        // that page would win the race and fail the parse.
+        final decoded = jsonDecode(body);
+        if (decoded is! Map<String, dynamic> ||
+            !decoded.containsKey('tag_name')) {
+          throw const FormatException('更新服务返回的内容无法识别');
+        }
+        return body;
       } on HttpException {
         rethrow;
       } on TimeoutException catch (e) {
         last = e;
       } on http.ClientException catch (e) {
         last = e;
+      } on FormatException catch (e) {
+        last = e;
       } on IOException catch (e) {
         last = e;
       }
-      if (attempt == 0) {
+      if (attempt + 1 < attempts && !stopped()) {
         await Future<void>.delayed(const Duration(milliseconds: 700));
       }
     }
-    throw last!;
+    throw last ?? TimeoutException('update check cancelled');
   }
 
   /// Turns the exceptions a failed check throws into a sentence a user can act
@@ -369,9 +470,62 @@ class UpdateService extends ChangeNotifier {
     _progress = 0;
     _error = null;
     _notify();
+    final failures = <Object>[];
+    // Try the route the check succeeded on first, then every other candidate:
+    // a route that is blocked, rate-limited, answers its own error page or
+    // drops mid-transfer only costs its own attempt.
+    for (final route in _routes(info.url, prefer: _mirrorBase)) {
+      if (_progress != 0) {
+        _progress = 0;
+        _notify();
+      }
+      try {
+        await _downloadFrom(route.url, part, info);
+        if (await target.exists()) await target.delete();
+        await part.rename(target.path);
+        _readyPath = target.path;
+        _info = info;
+        _progress = 1;
+        _status = UpdateStatus.ready;
+        _notify();
+        return;
+      } catch (e) {
+        failures.add(e);
+        try {
+          if (await part.exists()) await part.delete();
+        } catch (_) {}
+      }
+    }
+    final reason = _pickDownloadFailure(failures);
+    _error = reason is TimeoutException
+        ? '下载超时，请检查网络后重试'
+        : _friendlyError(reason);
+    _status = UpdateStatus.failed;
+    _notify();
+  }
+
+  /// A failed download's most useful explanation: an HTTP answer from a route
+  /// says more than a checksum mismatch, which in turn says more than a
+  /// timeout on whichever route happened to hang.
+  Object _pickDownloadFailure(List<Object> failures) {
+    for (final e in failures) {
+      if (e is HttpException) return e;
+    }
+    for (final e in failures) {
+      if (e is FormatException) return e;
+    }
+    for (final e in failures) {
+      if (e is TimeoutException) return e;
+    }
+    return failures.first;
+  }
+
+  /// Streams the asset from one route into [part] and verifies its size and
+  /// digest. Throws on any failure so the caller can try the next route.
+  Future<void> _downloadFrom(String url, File part, UpdateInfo info) async {
     IOSink? sink;
     try {
-      final req = http.Request('GET', Uri.parse(info.url));
+      final req = http.Request('GET', Uri.parse(url));
       req.headers['User-Agent'] = 'MusicFlow-Updater';
       final resp = await _client.send(req).timeout(const Duration(seconds: 30));
       if (resp.statusCode != 200) {
@@ -411,28 +565,10 @@ class UpdateService extends ChangeNotifier {
           digestSink?.value?.toString().toLowerCase() != info.sha256) {
         throw const FormatException('下载的文件校验失败');
       }
-      if (await target.exists()) await target.delete();
-      await part.rename(target.path);
-      _readyPath = target.path;
-      _info = info;
-      _progress = 1;
-      _status = UpdateStatus.ready;
-      _notify();
-    } catch (e) {
-      // Close the sink before deleting: Windows refuses to remove a file that
-      // still has an open handle, so the .part file was left behind whenever
-      // the failure happened mid-stream.
-      try {
-        await sink?.close();
-      } catch (_) {}
-      sink = null;
-      _error = e is TimeoutException ? '下载超时，请检查网络后重试' : _friendlyError(e);
-      _status = UpdateStatus.failed;
-      _notify();
-      try {
-        if (await part.exists()) await part.delete();
-      } catch (_) {}
     } finally {
+      // Close the sink before the caller deletes the partial file: Windows
+      // refuses to remove a file that still has an open handle, so the .part
+      // file was left behind whenever the failure happened mid-stream.
       try {
         await sink?.close();
       } catch (_) {}

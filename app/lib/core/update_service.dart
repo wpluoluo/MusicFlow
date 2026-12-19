@@ -19,7 +19,7 @@ const kFallbackAppVersion = '1.0.3';
 /// GitHub 加速镜像，统一按“前缀反代”使用：把完整 GitHub 地址直接拼在镜像地址
 /// 后面，release 查询与安装包下载走同一条规则。
 ///
-/// 国内直连 GitHub（尤其 api.github.com）经常握手超时或被重置，因此更新检查
+/// 直连 GitHub（尤其 api.github.com）经常握手超时或被重置，因此更新检查
 /// 会同时请求直连与所有镜像、取最先成功的那个；安装包下载先用检查成功的那条
 /// 线路，失败再依次换其它候选。镜像失效、限流或返回自己的网页只算这条线路
 /// 失败，不影响其余候选。
@@ -300,7 +300,7 @@ class UpdateService extends ChangeNotifier {
 
   /// Fetches the `releases/latest` body from the first route that answers.
   ///
-  /// Direct GitHub and every mirror are asked at once: in China
+  /// Direct GitHub and every mirror are asked at once: direct
   /// api.github.com is routinely blocked while a mirror answers in a second,
   /// and waiting on the direct attempt first (with its retry, 40 s at worst)
   /// left “正在检查更新” spinning long before a mirror was even tried.

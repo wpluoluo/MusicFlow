@@ -86,7 +86,7 @@ func LookupLyric(name, artist string, timeout time.Duration) string {
 		go func(s source) {
 			ch := make(chan res, 1)
 			go func() {
-				list, err := s.search(keyword)
+				list, err := searchPlatform(s.name, keyword)
 				if err != nil || len(list) == 0 {
 					ch <- res{}
 					return

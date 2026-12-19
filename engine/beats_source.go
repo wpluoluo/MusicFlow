@@ -51,7 +51,7 @@ func resolveDecodable(s Song) (string, bool) {
 			// Compared against the owner, not Source: Source is a comma-joined
 			// list on merged rows, so this was always true and every candidate
 			// searched again.
-			list, err := sr.search(keyword)
+			list, err := searchPlatform(name, keyword)
 			if err != nil || len(list) == 0 {
 				continue
 			}

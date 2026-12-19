@@ -377,7 +377,7 @@ class EngineClient {
         }
       }
     }
-    throw EngineException(lastError?.toString() ?? '无法播放');
+    throw EngineException(lastError?.toString() ?? '没有找到可播放的音源');
   }
 
   Future<Resolved> resolve(Song song) async {
@@ -386,7 +386,7 @@ class EngineClient {
             headers: {'Content-Type': 'application/json'}, body: jsonEncode(song.toJson()))
         .timeout(_readTimeout);
     if (r.statusCode != 200) {
-      throw EngineException('无法播放: ${utf8.decode(r.bodyBytes)}');
+      throw EngineException(_resolveFailure(utf8.decode(r.bodyBytes)));
     }
     return Resolved.fromJson(jsonDecode(utf8.decode(r.bodyBytes)) as Map<String, dynamic>);
   }
@@ -560,6 +560,20 @@ class EngineException implements Exception {
   final String message;
   @override
   String toString() => message;
+}
+
+/// Turns an engine `/resolve` error body into something a listener can read.
+///
+/// The engine answers with its sentinel `no playable source` when no platform
+/// produced a verified stream, and with a plain-text error otherwise. Both
+/// used to be pasted behind "无法播放: " here and then prefixed again by the
+/// player, so the bar read "这首歌暂时无法播放：无法播放: no playable source".
+String _resolveFailure(String body) {
+  final text = body.trim();
+  if (text.isEmpty || text == 'no playable source') {
+    return '没有找到可播放的音源';
+  }
+  return text;
 }
 
 /// Whether a `/health` body describes the engine at [exe].

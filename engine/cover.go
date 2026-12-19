@@ -116,7 +116,7 @@ func LookupCover(name, artist string, timeout time.Duration) string {
 			type sr struct{ list []model.Song }
 			ch := make(chan sr, 1)
 			go func() {
-				l, err := s.search(keyword)
+				l, err := searchPlatform(s.name, keyword)
 				if err != nil {
 					ch <- sr{}
 					return

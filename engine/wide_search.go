@@ -885,6 +885,28 @@ var wideSearchers = []struct {
 	{"migu", miguWideSongs},
 }
 
+// searchPlatform looks one keyword up on one platform through the same wide
+// search that /search uses.
+//
+// Resolve, lyric, cover and beat lookups used to call music-lib's Search
+// wrappers directly. Those are wired to endpoints the platforms no longer
+// answer (QQ's musicu search returns 2001 for every keyword) and ask for a
+// first page of ten rows, so a fallback could miss the exact version even on a
+// platform that has it. Keeping the lookup on wideSearchers means there is one
+// search implementation for the whole engine. A name missing from the table
+// still falls back to the library's own wrapper.
+func searchPlatform(name, keyword string) ([]model.Song, error) {
+	for _, s := range wideSearchers {
+		if s.name == name {
+			return s.fn(keyword, 1)
+		}
+	}
+	if sr := findSource(name); sr != nil {
+		return sr.search(keyword)
+	}
+	return nil, fmt.Errorf("unknown source: %s", name)
+}
+
 // ---------- artist search ----------
 
 // Artist is the flat DTO for a singer row, mirroring Playlist.

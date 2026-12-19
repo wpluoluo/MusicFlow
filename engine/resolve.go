@@ -2,6 +2,7 @@ package musicflow
 
 import (
 	"context"
+	"math"
 	"net/http"
 	"strings"
 	"sync"
@@ -118,6 +119,18 @@ type resolveCandidate struct {
 	elapsed time.Duration
 }
 
+// resolveAttempt is one platform's answer: either a verified URL, or a miss.
+// fault marks attempts where the platform itself failed (search error,
+// download error, dead URL). A platform that answered cleanly but simply does
+// not carry the track is healthy, so it must not be demoted: without this,
+// repeatedly tapping one unavailable song cooled every platform down for
+// minutes.
+type resolveAttempt struct {
+	cand  resolveCandidate
+	ok    bool
+	fault bool
+}
+
 // Resolve turns a song into a playable URL.
 //
 // Candidates are raced in parallel waves: every source starts at once, the
@@ -132,16 +145,7 @@ func Resolve(s Song) (Resolved, error) {
 	}
 
 	keyword := strings.TrimSpace(s.Name + " " + s.Artist)
-	type result struct {
-		cand resolveCandidate
-		ok   bool
-	}
-
-	cancelCtx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	_ = cancelCtx
-
-	results := make(chan result, len(candidates))
+	results := make(chan resolveAttempt, len(candidates))
 	started := time.Now()
 
 	for _, name := range candidates {
@@ -154,54 +158,98 @@ func Resolve(s Song) (Resolved, error) {
 				ID: s.ID, Name: s.Name, Artist: s.Artist,
 				Album: s.Album, Duration: s.Duration, Source: name,
 			}
+			miss := func(fault bool) {
+				results <- resolveAttempt{cand: resolveCandidate{name: name}, fault: fault}
+			}
+			// download turns a chosen row into a verified stream. The lyric is
+			// fetched only once the audio works, so a dead candidate does not
+			// spend a lyric request.
+			download := func(row model.Song) bool {
+				u, err := sr.dl(&row)
+				if err != nil || strings.TrimSpace(u) == "" {
+					return false
+				}
+				if !probePlayable(u, name) {
+					return false
+				}
+				out := Resolved{
+					URL: u, Source: name, Cover: row.Cover,
+					Bitrate: row.Bitrate, Ext: row.Ext,
+				}
+				if lrc, lerr := sr.lyric(&row); lerr == nil {
+					out.Lyric = lrc
+				}
+				results <- resolveAttempt{
+					cand: resolveCandidate{
+						name: name, out: out,
+						score:   -health.score(name),
+						elapsed: time.Since(started),
+					},
+					ok: true,
+				}
+				return true
+			}
+
+			owner := ownerOf(s)
+			if mc.ID != "" && name == owner {
+				// The id came from this platform, so it is the fastest route —
+				// but it can be stale, or point at a paid release the platform
+				// refuses to stream. Before giving up on the platform, look the
+				// title up there again; the catalogue may carry the same
+				// recording under another id (or a free one).
+				if download(mc) {
+					return
+				}
+				list, err := searchPlatform(name, keyword)
+				if err != nil {
+					miss(true)
+					return
+				}
+				if len(list) == 0 {
+					miss(false)
+					return
+				}
+				best := pickBest(list, s)
+				if !plausibleMatch(best, s) || best.ID == mc.ID {
+					miss(false)
+					return
+				}
+				best.Source = name
+				if download(best) {
+					return
+				}
+				miss(true)
+				return
+			}
+
 			// Only the platform the id came from may use it. A merged row lists
 			// every source that carries the track, but the id is meaningless on
 			// the others: kuwo turned netease's 436346833 into a podcast
 			// episode instead of the song.
-			if mc.ID == "" || name != ownerOf(s) {
-				list, err := sr.search(keyword)
-				if err != nil || len(list) == 0 {
-					results <- result{cand: resolveCandidate{name: name}}
-					return
-				}
-				best := pickBest(list, s)
-				if !plausibleMatch(best, s) {
-					results <- result{cand: resolveCandidate{name: name}}
-					return
-				}
-				mc = best
-				mc.Source = name
-			}
-			u, err := sr.dl(&mc)
-			if err != nil || strings.TrimSpace(u) == "" {
-				results <- result{cand: resolveCandidate{name: name}}
+			list, err := searchPlatform(name, keyword)
+			if err != nil {
+				miss(true)
 				return
 			}
-			if !probePlayable(u, name) {
-				results <- result{cand: resolveCandidate{name: name}}
+			if len(list) == 0 {
+				miss(false)
 				return
 			}
-			out := Resolved{
-				URL: u, Source: name, Cover: mc.Cover,
-				Bitrate: mc.Bitrate, Ext: mc.Ext,
+			best := pickBest(list, s)
+			if !plausibleMatch(best, s) {
+				miss(false)
+				return
 			}
-			if lrc, lerr := sr.lyric(&mc); lerr == nil {
-				out.Lyric = lrc
+			best.Source = name
+			if download(best) {
+				return
 			}
-			results <- result{
-				cand: resolveCandidate{
-					name: name, out: out,
-					score:   -health.score(name),
-					elapsed: time.Since(started),
-				},
-				ok: true,
-			}
+			miss(true)
 		}(sr, name)
 	}
 
 	// Take the first successful, verified candidate.
 	var winner *resolveCandidate
-	failedSources := make([]string, 0, len(candidates))
 	for i := 0; i < len(candidates); i++ {
 		select {
 		case r := <-results:
@@ -209,15 +257,10 @@ func Resolve(s Song) (Resolved, error) {
 				health.ok(r.cand.name)
 				c := r.cand
 				winner = &c
-				cancel()
-			} else {
-				// Record which sources failed so a persistently broken platform
-				// is demoted even when another source covers the track.
-				if r.cand.name != "" {
-					health.fail(r.cand.name)
-					failedSources = append(failedSources, r.cand.name)
-				}
-				continue
+			} else if r.fault && r.cand.name != "" {
+				// Record which platforms actually failed so a broken one is
+				// demoted even when another source covers the track.
+				health.fail(r.cand.name)
 			}
 		case <-time.After(9 * time.Second):
 			i = len(candidates) // stop waiting; use whatever succeeded
@@ -228,9 +271,6 @@ func Resolve(s Song) (Resolved, error) {
 	}
 
 	if winner == nil {
-		for _, name := range candidates {
-			health.fail(name)
-		}
 		return Resolved{}, ErrNoSource
 	}
 
@@ -282,26 +322,34 @@ func orderedCandidates(s Song) []string {
 	}
 	return out
 }
+
 // pickBest chooses the closest match for a wanted song among search results.
+//
+// Plausible candidates outrank everything else before the finer score is
+// applied: the first row a platform returns is often a soundalike or a cover,
+// and taking it just because it scored highest among implausible rows is how a
+// wrong track used to win over the exact version further down the page.
 func pickBest(list []model.Song, want Song) model.Song {
 	best := list[0]
-	bestScore := -1.0
+	bestScore := math.Inf(-1)
 	for _, it := range list {
 		score := 0.0
-		if normalizeKey(it.Name) == normalizeKey(want.Name) {
+		if plausibleMatch(it, want) {
+			score += 10
+		}
+		switch {
+		case normalizeKey(it.Name) == normalizeKey(want.Name):
+			score += 4
+		case titleNear(normalizeKey(want.Name), normalizeKey(it.Name)):
 			score += 2
 		}
-		if normalizeKey(it.Artist) == normalizeKey(want.Artist) {
-			score += 1
+		// Artist strings differ in separators across platforms ("、" vs " / "),
+		// so compare the first credited name only.
+		if a, b := firstArtist(it.Artist), firstArtist(want.Artist); a != "" && a == b {
+			score += 2
 		}
-		if want.Duration > 0 && it.Duration > 0 {
-			diff := it.Duration - want.Duration
-			if diff < 0 {
-				diff = -diff
-			}
-			if diff <= 3 {
-				score += 1
-			}
+		if durationsCompatible(it.Duration, want.Duration) && it.Duration > 0 && want.Duration > 0 {
+			score += 1
 		}
 		if score > bestScore {
 			bestScore = score
@@ -327,6 +375,65 @@ func ownerOf(s Song) string {
 	return first
 }
 
+// matchDurationSlack is how far two platforms' lengths may differ for the same
+// recording. Platform metadata is not in sync to the second, but a gap larger
+// than this is a different cut (original vs remix, short vs album version).
+const matchDurationSlack = 3
+
+// durationsCompatible reports whether two lengths can describe the same cut.
+// An unknown length (0, as migu reports) is no evidence either way, so it is
+// treated as compatible; callers that need positive confirmation check for
+// non-zero lengths themselves.
+func durationsCompatible(a, b int) bool {
+	if a <= 0 || b <= 0 {
+		return true
+	}
+	d := a - b
+	if d < 0 {
+		d = -d
+	}
+	return d <= matchDurationSlack
+}
+
+// editionMarker is what platforms append to (or drop from) a version label:
+// the same recording is "虞兮叹 (DJ沈念版)" on kugou and "虞兮叹 (DJ沈念)" on
+// netease and kuwo, and QQ keeps the bare title. Requiring byte-identical
+// normalized titles made those rows look like different songs, so a track that
+// was only ever offered as a paid release on its own platform could not fall
+// back to a platform that streams it.
+const editionMarker = "版"
+
+// titleNear reports whether the candidate title could name the wanted track
+// although the two differ slightly.
+//
+//   - Same title once a trailing "版" is ignored: "虞兮叹 (DJ沈念版)" and
+//     "虞兮叹 (DJ沈念)".
+//   - Candidate wrote the bare title without the wanted edition marker:
+//     "虞兮叹" for "虞兮叹 (DJ沈念版)".
+//
+// The second form is only an indication: the bare title is also the original
+// version's name, so plausibleMatch still requires both durations to agree.
+//
+// Both arguments are expected to be normalized already.
+func titleNear(wantNorm, candidateNorm string) bool {
+	if candidateNorm == "" {
+		return false
+	}
+	if wantNorm == candidateNorm {
+		return true
+	}
+	if strings.TrimSuffix(wantNorm, editionMarker) == strings.TrimSuffix(candidateNorm, editionMarker) {
+		return true
+	}
+	if strings.HasPrefix(wantNorm, candidateNorm) {
+		rest := wantNorm[len(candidateNorm):]
+		if strings.HasSuffix(rest, editionMarker) {
+			return true
+		}
+	}
+	return false
+}
+
 // plausibleMatch rejects a cross-platform search hit that is not the same
 // track. Without it, looking a song up on a platform that does not have it
 // happily downloads whatever ranked first for the keyword.
@@ -334,8 +441,21 @@ func plausibleMatch(candidate model.Song, want Song) bool {
 	if strings.TrimSpace(candidate.ID) == "" {
 		return false
 	}
-	if normalizeKey(candidate.Name) != normalizeKey(want.Name) {
-		return false
+	cn, wn := normalizeKey(candidate.Name), normalizeKey(want.Name)
+	if cn != wn {
+		// The titles differ slightly, e.g. 沈念版 vs 沈念. Accept it only where
+		// the difference is an edition marker, and for the bare-title form
+		// require the lengths to confirm it — otherwise the original cut (a
+		// few seconds longer or shorter) would silently answer a request for
+		// the remix.
+		if !titleNear(wn, cn) {
+			return false
+		}
+		if strings.TrimSuffix(wn, editionMarker) != strings.TrimSuffix(cn, editionMarker) {
+			if want.Duration <= 0 || candidate.Duration <= 0 || !durationsCompatible(candidate.Duration, want.Duration) {
+				return false
+			}
+		}
 	}
 	// Artist strings differ in separators across platforms ("、" vs " / "), so
 	// compare the first credited name only.

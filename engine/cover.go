@@ -4,6 +4,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/guohuiyuan/music-lib/model"
@@ -169,14 +170,50 @@ func LookupCover(name, artist string, timeout time.Duration) string {
 	return ""
 }
 
+// coverFillWorkers bounds how many lookups run at once while a batch is being
+// backfilled; a lookup fans out to every platform, so a handful of workers is
+// already plenty of parallel traffic.
+const coverFillWorkers = 8
+
 // FillCovers backfills missing artwork for a batch, preserving order.
+//
+// [timeout] is the budget for the whole batch, not per row. The kuwo top lists
+// carry 300 tracks and come with no artwork at all, and filling them one row
+// at a time took 20–40 s — past the client's read timeout, which is what made
+// a chart open to an error instead of a list. Rows that are not reached before
+// the budget runs out keep their placeholder; their lookups stay cached, so
+// the next load of the same list picks up where this one stopped.
 func FillCovers(songs []Song, timeout time.Duration) []Song {
-	for i := range songs {
-		if !isPlaceholderCover(songs[i].Cover) {
-			continue
-		}
-		songs[i].Cover = LookupCover(songs[i].Name, songs[i].Artist, timeout)
+	deadline := time.Now().Add(timeout)
+	var next atomic.Int64
+	var wg sync.WaitGroup
+	workers := coverFillWorkers
+	if workers > len(songs) {
+		workers = len(songs)
 	}
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				i := int(next.Add(1) - 1)
+				if i >= len(songs) {
+					return
+				}
+				if !isPlaceholderCover(songs[i].Cover) {
+					continue
+				}
+				if time.Now().After(deadline) {
+					return
+				}
+				// The full timeout, not what is left of the budget: a lookup
+				// cut short would be remembered as "no artwork exists" for a
+				// track that does have some.
+				songs[i].Cover = LookupCover(songs[i].Name, songs[i].Artist, timeout)
+			}
+		}()
+	}
+	wg.Wait()
 	return songs
 }
 

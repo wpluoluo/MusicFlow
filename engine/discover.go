@@ -201,7 +201,8 @@ func HotSongs(source string, limit int) []Song {
 				Bitrate: it.Bitrate, IsVIP: it.IsVIP,
 			})
 		}
-		return out
+		// Kuwo's chart endpoint sends no artwork (see FillCovers).
+		return FillCovers(out, 2500*time.Millisecond)
 	}
 	return nil
 }

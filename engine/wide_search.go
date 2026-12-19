@@ -1268,7 +1268,9 @@ func ArtistSongs(source, id, name string) []Song {
 			Bitrate: it.Bitrate, IsVIP: it.IsVIP,
 		})
 	}
-	return out
+	// Kuwo's artist endpoint carries no artwork at all while the other four
+	// do; backfill it like the playlist lists do.
+	return FillCovers(out, 2500*time.Millisecond)
 }
 
 func neteaseArtistSongs(id string) ([]model.Song, error) {
@@ -1536,7 +1538,47 @@ func splitKugouFilename(filename string) (artist, name string) {
 	return "", filename
 }
 
+// Kuwo's backend nodes disagree about the artistid filter: about half the
+// requests lose it and answer with either nothing or a single unrelated track
+// (a cover of "哪里都是你" for artist 336) whose ARTISTID is 0. Ask again until
+// the page holds a track credited to the artist, otherwise 周杰伦 shows up with
+// a one-song discography and 林俊杰 with none.
+const kuwoArtistAttempts = 5
+
+// kuwoArtistPage is a variable so tests can swap the network call out.
+var kuwoArtistPage = kuwoArtistSongsPage
+
 func kuwoArtistSongs(artistID, name string) ([]model.Song, error) {
+	var lastErr error
+	for attempt := 0; attempt < kuwoArtistAttempts; attempt++ {
+		list, err := kuwoArtistPage(artistID, name)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		lastErr = nil
+		if kuwoArtistHasOwnTrack(list, artistID) {
+			return list, nil
+		}
+	}
+	if lastErr != nil {
+		return nil, lastErr
+	}
+	// Every attempt came back empty or with other people's songs: treat it as
+	// a miss so the caller falls through to the next platform.
+	return []model.Song{}, nil
+}
+
+func kuwoArtistHasOwnTrack(list []model.Song, artistID string) bool {
+	for _, it := range list {
+		if it.Extra["artist_id"] == artistID {
+			return true
+		}
+	}
+	return false
+}
+
+func kuwoArtistSongsPage(artistID, name string) ([]model.Song, error) {
 	// Kuwo's search endpoint filters by artist id when the keyword is empty.
 	body, err := wideGet("http://search.kuwo.cn/r.s?"+url.Values{
 		"all": {""}, "ft": {"music"}, "itemset": {"web_2013"}, "client": {"kt"},
@@ -1551,6 +1593,7 @@ func kuwoArtistSongs(artistID, name string) ([]model.Song, error) {
 			MusicRID string `json:"MUSICRID"`
 			SongName string `json:"NAME"`
 			Artist   string `json:"ARTIST"`
+			ArtistID string `json:"ARTISTID"`
 			Album    string `json:"ALBUM"`
 			Duration string `json:"DURATION"`
 			MInfo    string `json:"MINFO"`
@@ -1578,7 +1621,7 @@ func kuwoArtistSongs(artistID, name string) ([]model.Song, error) {
 			Album:  cleanHTMLText(it.Album), Duration: duration,
 			Size: kuwoMInfoSize(it.MInfo), Bitrate: kuwoMInfoBitrate(it.MInfo),
 			Cover: cover, Link: fmt.Sprintf("http://www.kuwo.cn/play_detail/%s", rid),
-			Extra: map[string]string{"rid": rid},
+			Extra: map[string]string{"rid": rid, "artist_id": strings.TrimSpace(it.ArtistID)},
 		})
 	}
 	return out, nil

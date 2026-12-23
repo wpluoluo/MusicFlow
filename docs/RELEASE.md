@@ -49,7 +49,7 @@ git push origin main --tags
 3. `cd engine && go test ./...` —— 全绿
 4. 手动跑一次桌面版与手机版，确认能搜到歌、能播放、暂停恢复正常
 5. `CHANGELOG.md` 的 Unreleased 段改成新版本号，并补上日期
-6. 确认 `dist/` 里只有成品，没有测试遗留的 `musicflow-data/`
+6. 确认 `dist/` 里只有成品，没有测试遗留的 `musicflow-data/`（便携版的数据目录在 exe 旁边，直接在 `dist/` 里运行就会生成它；本机试运行请复制到 `dist` 之外的目录，上传时也只上传下面两个成品文件）
 
 ## 构建
 

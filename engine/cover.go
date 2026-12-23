@@ -89,6 +89,9 @@ func normalizeCoverKey(name, artist string) coverKey {
 // LookupCover finds artwork for a track by asking each platform's search.
 // Results are cached in memory, and misses are remembered briefly so a row
 // without any artwork does not trigger a fresh lookup on every rebuild.
+// Only artwork from a row with the same title (and, when both sides credit an
+// artist, the same leading artist) is accepted: a wrong cover is worse than a
+// placeholder.
 func LookupCover(name, artist string, timeout time.Duration) string {
 	key := normalizeCoverKey(name, artist)
 	if key.name == "" {
@@ -107,6 +110,7 @@ func LookupCover(name, artist string, timeout time.Duration) string {
 	coverMu.RUnlock()
 
 	keyword := strings.TrimSpace(name + " " + artist)
+	wantArtist := firstArtist(artist)
 	type result struct {
 		cover string
 	}
@@ -131,13 +135,14 @@ func LookupCover(name, artist string, timeout time.Duration) string {
 					if isPlaceholderCover(it.Cover) {
 						continue
 					}
-					if normalizeKey(it.Name) == key.name {
-						best = it.Cover
-						break
+					if normalizeKey(it.Name) != key.name {
+						continue
 					}
-					if best == "" {
-						best = it.Cover
+					if got := firstArtist(it.Artist); wantArtist != "" && got != "" && wantArtist != got {
+						continue
 					}
+					best = it.Cover
+					break
 				}
 				done <- result{best}
 			case <-time.After(timeout):

@@ -2,6 +2,7 @@ package musicflow
 
 import (
 	"fmt"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -13,6 +14,18 @@ import (
 // answers with a cover after [delay], and clears the cover caches for the
 // duration of the test. The returned counter counts lookups.
 func setupCoverFake(t *testing.T, delay time.Duration) *atomic.Int64 {
+	t.Helper()
+	return setupCoverSearch(t, func(keyword string) []model.Song {
+		// LookupCover searches by "name artist"; return the plain title and
+		// artist like platform search rows do.
+		return []model.Song{{
+			Name: strings.TrimSuffix(keyword, " 歌手"), Artist: "歌手",
+			Cover: "https://img.example/cover.jpg",
+		}}
+	}, delay)
+}
+
+func setupCoverSearch(t *testing.T, rows func(string) []model.Song, delay time.Duration) *atomic.Int64 {
 	t.Helper()
 	oldSources, oldWide := sources, wideSearchers
 	coverMu.Lock()
@@ -33,11 +46,46 @@ func setupCoverFake(t *testing.T, delay time.Duration) *atomic.Int64 {
 	}
 	wideSearchers = []entry{{"fake", func(keyword string, page int) ([]model.Song, error) {
 		calls.Add(1)
-		time.Sleep(delay)
-		return []model.Song{{Name: keyword, Cover: "https://img.example/cover.jpg"}}, nil
+		if delay > 0 {
+			time.Sleep(delay)
+		}
+		return rows(keyword), nil
 	}}}
 	sources = []source{{"fake", func(string) ([]model.Song, error) { return nil, nil }, nil, nil, ""}}
 	return calls
+}
+
+// Artwork is only taken from a row that matches title and artist: an unrelated
+// first result or another singer's same-titled song must never supply it.
+func TestLookupCoverOnlyTakesMatchingArtwork(t *testing.T) {
+	setupCoverSearch(t, func(keyword string) []model.Song {
+		switch {
+		case strings.HasPrefix(keyword, "晴天 "):
+			return []model.Song{
+				{Name: "晴天", Artist: "别人", Cover: "https://img.example/wrong-artist.jpg"},
+				{Name: "晴天", Artist: "周杰伦", Cover: "https://img.example/right.jpg"},
+			}
+		case strings.HasPrefix(keyword, "冷门歌 "):
+			return []model.Song{
+				{Name: "完全无关的歌", Artist: "周杰伦", Cover: "https://img.example/unrelated.jpg"},
+			}
+		case strings.HasPrefix(keyword, "同名不同人 "):
+			return []model.Song{
+				{Name: "同名不同人", Artist: "别人", Cover: "https://img.example/other-singer.jpg"},
+			}
+		}
+		return nil
+	}, 0)
+
+	if got := LookupCover("晴天", "周杰伦", time.Second); got != "https://img.example/right.jpg" {
+		t.Fatalf("got %q, want the matching artist's cover", got)
+	}
+	if got := LookupCover("冷门歌", "周杰伦", time.Second); got != "" {
+		t.Fatalf("got unrelated cover %q, want none", got)
+	}
+	if got := LookupCover("同名不同人", "周杰伦", time.Second); got != "" {
+		t.Fatalf("got another artist's cover %q, want none", got)
+	}
 }
 
 // Artwork that is already there stays, missing artwork is filled, and rows

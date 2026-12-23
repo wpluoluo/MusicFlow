@@ -14,7 +14,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 /// version and the assets carry the installers.
 const updateRepo = 'wpluoluo/MusicFlow';
 const updateApiUrl = 'https://api.github.com/repos/$updateRepo/releases/latest';
-const kFallbackAppVersion = '1.0.3';
+const kFallbackAppVersion = '1.0.4';
 
 /// GitHub 加速镜像，统一按“前缀反代”使用：把完整 GitHub 地址直接拼在镜像地址
 /// 后面，release 查询与安装包下载走同一条规则。

@@ -449,4 +449,28 @@ void main() {
     expect(svc.error, 'GitHub 访问受限，请稍后再试');
     svc.dispose();
   });
+
+  test('a local save failure does not re-download from other mirrors', () async {
+    // Occupy the target path with a directory so renaming the download fails.
+    Directory('${dir.path}/MusicFlow-1.2.0.apk').createSync();
+    var downloads = 0;
+    final client = MockClient((req) async {
+      if (isApi(req)) {
+        return req.url.toString() == updateApiUrl
+            ? api(release(digest: 'sha256:$apkSha'))
+            : http.Response('', 404);
+      }
+      downloads++;
+      return http.Response.bytes(apkBytes, 200);
+    });
+    final svc = build(client, '1.0.0');
+    await svc.check();
+    expect(svc.status, UpdateStatus.failed);
+    expect(svc.showPrompt, isFalse);
+    expect(svc.error, contains('无法保存更新文件'));
+    expect(downloads, 1);
+    // Only the pre-existing directory remains; no .part leftovers.
+    expect(dir.listSync(), hasLength(1));
+    svc.dispose();
+  });
 }

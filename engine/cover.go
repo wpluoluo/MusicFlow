@@ -177,12 +177,15 @@ const coverFillWorkers = 8
 
 // FillCovers backfills missing artwork for a batch, preserving order.
 //
-// [timeout] is the budget for the whole batch, not per row. The kuwo top lists
-// carry 300 tracks and come with no artwork at all, and filling them one row
-// at a time took 20–40 s — past the client's read timeout, which is what made
-// a chart open to an error instead of a list. Rows that are not reached before
-// the budget runs out keep their placeholder; their lookups stay cached, so
-// the next load of the same list picks up where this one stopped.
+// [timeout] is the budget for starting new lookups, not for the whole batch:
+// lookups already running get their full timeout so a slow answer is not
+// mistaken for "no artwork exists", and the batch may overrun the budget by up
+// to one lookup's timeout. The kuwo top lists carry 300 tracks and come with no
+// artwork at all, and filling them one row at a time took 20–40 s — past the
+// client's read timeout, which is what made a chart open to an error instead
+// of a list. Rows not reached before the budget runs out keep their
+// placeholder; completed lookups are cached, so the next load of the same list
+// continues where this one stopped.
 func FillCovers(songs []Song, timeout time.Duration) []Song {
 	deadline := time.Now().Add(timeout)
 	var next atomic.Int64

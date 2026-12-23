@@ -1268,8 +1268,8 @@ func ArtistSongs(source, id, name string) []Song {
 			Bitrate: it.Bitrate, IsVIP: it.IsVIP,
 		})
 	}
-	// Kuwo's artist endpoint carries no artwork at all while the other four
-	// do; backfill it like the playlist lists do.
+	// Backfill covers the endpoint left blank (kuwo's artist list has none);
+	// rows that already carry artwork are skipped.
 	return FillCovers(out, 2500*time.Millisecond)
 }
 
@@ -1545,12 +1545,23 @@ func splitKugouFilename(filename string) (artist, name string) {
 // a one-song discography and 林俊杰 with none.
 const kuwoArtistAttempts = 5
 
+// kuwoArtistBudget caps how long the retry loop may keep starting attempts.
+// Without it five attempts that each hang for wideHTTPTimeout (6 s) add up to
+// ~30 s and hit the client's 25 s read timeout first, turning a kuwo stall into
+// an error page. An attempt already in flight may finish after the budget, so
+// the worst case is kuwoArtistBudget + wideHTTPTimeout (≈21 s).
+var kuwoArtistBudget = 15 * time.Second
+
 // kuwoArtistPage is a variable so tests can swap the network call out.
 var kuwoArtistPage = kuwoArtistSongsPage
 
 func kuwoArtistSongs(artistID, name string) ([]model.Song, error) {
 	var lastErr error
+	deadline := time.Now().Add(kuwoArtistBudget)
 	for attempt := 0; attempt < kuwoArtistAttempts; attempt++ {
+		if attempt > 0 && !time.Now().Before(deadline) {
+			break
+		}
 		list, err := kuwoArtistPage(artistID, name)
 		if err != nil {
 			lastErr = err
@@ -1564,8 +1575,9 @@ func kuwoArtistSongs(artistID, name string) ([]model.Song, error) {
 	if lastErr != nil {
 		return nil, lastErr
 	}
-	// Every attempt came back empty or with other people's songs: treat it as
-	// a miss so the caller falls through to the next platform.
+	// No attempt produced the artist's own tracks: return an empty list rather
+	// than other artists' songs. ArtistSongs reports an empty page for kuwo;
+	// the caller does not fall through to another platform here.
 	return []model.Song{}, nil
 }
 

@@ -2,6 +2,7 @@ package musicflow
 
 import (
 	"testing"
+	"time"
 
 	"github.com/guohuiyuan/music-lib/model"
 )
@@ -44,7 +45,7 @@ func TestKuwoArtistSongsRetriesAPageWithoutTheArtist(t *testing.T) {
 }
 
 // When every attempt only carries other artists' tracks there is no usable
-// answer: return nothing so the caller can try the next platform.
+// answer: return an empty page rather than someone else's songs.
 func TestKuwoArtistSongsGivesUpAfterRepeatedForeignPages(t *testing.T) {
 	old := kuwoArtistPage
 	t.Cleanup(func() { kuwoArtistPage = old })
@@ -109,5 +110,35 @@ func TestKuwoArtistSongsRetriesEmptyPages(t *testing.T) {
 	}
 	if calls != 2 {
 		t.Errorf("made %d requests, want 2", calls)
+	}
+}
+
+// Five slow requests (6 s timeout each) would outrun the client's 25 s read
+// timeout; the retry loop must stop starting attempts once its budget is gone.
+func TestKuwoArtistSongsStopsAtTheTimeBudget(t *testing.T) {
+	oldPage, oldBudget := kuwoArtistPage, kuwoArtistBudget
+	t.Cleanup(func() { kuwoArtistPage, kuwoArtistBudget = oldPage, oldBudget })
+	kuwoArtistBudget = 60 * time.Millisecond
+
+	calls := 0
+	kuwoArtistPage = func(artistID, name string) ([]model.Song, error) {
+		calls++
+		time.Sleep(50 * time.Millisecond)
+		return nil, nil
+	}
+
+	start := time.Now()
+	list, err := kuwoArtistSongs("336", "周杰伦")
+	if err != nil {
+		t.Fatalf("kuwoArtistSongs error: %v", err)
+	}
+	if len(list) != 0 {
+		t.Fatalf("got %v, want an empty list", list)
+	}
+	if calls >= kuwoArtistAttempts {
+		t.Fatalf("made %d requests, budget should have cut before %d", calls, kuwoArtistAttempts)
+	}
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Fatalf("took %v, well past the 60ms budget", elapsed)
 	}
 }

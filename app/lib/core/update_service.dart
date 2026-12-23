@@ -61,6 +61,22 @@ Object _pickFetchFailure(Object? direct, List<Object> failures) {
   return direct ?? failures.first;
 }
 
+/// A failed download's most useful explanation: an HTTP answer from a route
+/// says more than a checksum mismatch, which in turn says more than a
+/// timeout on whichever route happened to hang.
+Object _pickDownloadFailure(List<Object> failures) {
+  for (final e in failures) {
+    if (e is HttpException) return e;
+  }
+  for (final e in failures) {
+    if (e is FormatException) return e;
+  }
+  for (final e in failures) {
+    if (e is TimeoutException) return e;
+  }
+  return failures.first;
+}
+
 enum UpdateTarget { android, windows, other }
 
 enum UpdateStatus { idle, checking, upToDate, downloading, ready, failed }
@@ -471,6 +487,7 @@ class UpdateService extends ChangeNotifier {
     _error = null;
     _notify();
     final failures = <Object>[];
+    Object? localFailure;
     // Try the route the check succeeded on first, then every other candidate:
     // a route that is blocked, rate-limited, answers its own error page or
     // drops mid-transfer only costs its own attempt.
@@ -481,43 +498,42 @@ class UpdateService extends ChangeNotifier {
       }
       try {
         await _downloadFrom(route.url, part, info);
-        if (await target.exists()) await target.delete();
-        await part.rename(target.path);
-        _readyPath = target.path;
-        _info = info;
-        _progress = 1;
-        _status = UpdateStatus.ready;
-        _notify();
-        return;
       } catch (e) {
         failures.add(e);
         try {
           if (await part.exists()) await part.delete();
         } catch (_) {}
+        continue;
       }
+      try {
+        if (await target.exists()) await target.delete();
+        await part.rename(target.path);
+      } catch (e) {
+        // The file arrived intact; moving it into place failed locally.
+        // Retrying other mirrors would download the same bytes for nothing.
+        localFailure = e;
+        try {
+          if (await part.exists()) await part.delete();
+        } catch (_) {}
+        break;
+      }
+      _readyPath = target.path;
+      _info = info;
+      _progress = 1;
+      _status = UpdateStatus.ready;
+      _notify();
+      return;
     }
-    final reason = _pickDownloadFailure(failures);
-    _error = reason is TimeoutException
-        ? '下载超时，请检查网络后重试'
-        : _friendlyError(reason);
+    if (localFailure != null) {
+      _error = '无法保存更新文件，请检查磁盘空间或文件占用后重试';
+    } else {
+      final reason = _pickDownloadFailure(failures);
+      _error = reason is TimeoutException
+          ? '下载超时，请检查网络后重试'
+          : _friendlyError(reason);
+    }
     _status = UpdateStatus.failed;
     _notify();
-  }
-
-  /// A failed download's most useful explanation: an HTTP answer from a route
-  /// says more than a checksum mismatch, which in turn says more than a
-  /// timeout on whichever route happened to hang.
-  Object _pickDownloadFailure(List<Object> failures) {
-    for (final e in failures) {
-      if (e is HttpException) return e;
-    }
-    for (final e in failures) {
-      if (e is FormatException) return e;
-    }
-    for (final e in failures) {
-      if (e is TimeoutException) return e;
-    }
-    return failures.first;
   }
 
   /// Streams the asset from one route into [part] and verifies its size and

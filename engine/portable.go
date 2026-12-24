@@ -13,21 +13,24 @@ import (
 // It carries a version so a future format change can be migrated instead of
 // silently failing on an old file.
 type ExportBundle struct {
-	Version   int       `json:"version"`
-	Exported  int64     `json:"exportedAt"`
-	Library   Library   `json:"library"`
+	Version  int     `json:"version"`
+	Exported int64   `json:"exportedAt"`
+	Library  Library `json:"library"`
 }
 
 // exportVersion is the newest bundle format the engine understands.
 //
 // v1: { version, exportedAt, library }
 // v2: adds { preferences } written by the client; the engine ignores that block
-//     and only merges the library, but must not reject the file.
+//
+//	and only merges the library, but must not reject the file.
 const exportVersion = 2
 
 // ExportLibrary snapshots everything the user owns.
 func ExportLibrary() ExportBundle {
 	lib := loadLibrary()
+	// NAS sync tombstones belong to sync peers, not manual backup files.
+	lib.SyncRemoved = nil
 	return ExportBundle{
 		Version:  exportVersion,
 		Exported: time.Now().UnixMilli(),
@@ -57,10 +60,10 @@ func ExportToFile() (string, error) {
 
 // ImportResult reports what an import actually changed.
 type ImportResult struct {
-	OK        bool `json:"ok"`
-	Playlists int  `json:"playlistsAdded"`
-	Liked     int  `json:"likedAdded"`
-	Recent    int  `json:"recentAdded"`
+	OK        bool   `json:"ok"`
+	Playlists int    `json:"playlistsAdded"`
+	Liked     int    `json:"likedAdded"`
+	Recent    int    `json:"recentAdded"`
 	Error     string `json:"error,omitempty"`
 }
 

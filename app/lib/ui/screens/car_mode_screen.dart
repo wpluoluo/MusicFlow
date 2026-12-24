@@ -10,6 +10,7 @@ import '../../core/play_mode.dart';
 import '../../core/lyrics.dart';
 import '../../core/models.dart';
 import '../../core/player_controller.dart';
+import '../../core/settings_store.dart';
 import '../widgets/artwork.dart';
 
 /// Car mode.
@@ -44,6 +45,7 @@ class _CarModeScreenState extends State<CarModeScreen>
   String _lyricKey = '';
   bool _showLyrics = true;
   bool _busy = false;
+  bool _addingToPlaylist = false;
 
   @override
   void initState() {
@@ -116,10 +118,25 @@ class _CarModeScreenState extends State<CarModeScreen>
         child: LayoutBuilder(
           builder: (context, c) {
             final wide = c.maxWidth > c.maxHeight;
-            final art = wide
+            // Available height inside the outer padding. Both the artwork pulse
+            // and the panel must fit within it; short landscape phones otherwise
+            // overflowed even before the song-action row existed.
+            final h = c.maxHeight - (wide ? 28.0 : 22.0);
+            final fullBudget = wide ? 430.0 : 390.0;
+            var art = wide
                 ? (c.maxHeight - 44).clamp(110.0, 280.0)
                 : (c.maxHeight * 0.30).clamp(110.0, 260.0);
-            final panel = _panel(p, song, wide);
+            var compact = false;
+            if (wide) {
+              if (art * 1.18 + 50 > h || h < fullBudget) {
+                compact = true;
+                art = math.min(art, math.min(200.0, (h - 64) / 1.18));
+              }
+            } else if (art * 1.18 + 50 + fullBudget + 10 > h) {
+              compact = true;
+              art = ((h - 10 - 340 - 50) / 1.18).clamp(110.0, art);
+            }
+            art = art.clamp(110.0, 280.0);
 
             return Stack(
               children: [
@@ -130,7 +147,12 @@ class _CarModeScreenState extends State<CarModeScreen>
                       children: [
                         _pulse(art, p, song),
                         const SizedBox(width: 24),
-                        Expanded(child: panel),
+                        Expanded(
+                          child: LayoutBuilder(
+                            builder: (context, lc) =>
+                                _panel(p, song, wide, compact, lc.maxHeight),
+                          ),
+                        ),
                       ],
                     ),
                   )
@@ -141,7 +163,12 @@ class _CarModeScreenState extends State<CarModeScreen>
                       children: [
                         _pulse(art, p, song),
                         const SizedBox(height: 10),
-                        Expanded(child: panel),
+                        Expanded(
+                          child: LayoutBuilder(
+                            builder: (context, lc) =>
+                                _panel(p, song, wide, compact, lc.maxHeight),
+                          ),
+                        ),
                       ],
                     ),
                   ),
@@ -275,7 +302,11 @@ class _CarModeScreenState extends State<CarModeScreen>
     );
   }
 
-  Widget _panel(PlayerController p, Song song, bool wide) {
+  Widget _panel(
+      PlayerController p, Song song, bool wide, bool compact, double maxHeight) {
+    // In the tightest landscape heights there is room for only the current lyric
+    // line -- or, on extreme displays, none -- rather than overflowing buttons.
+    final lyricsFit = _showLyrics && (!compact || maxHeight >= 318);
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       mainAxisAlignment: MainAxisAlignment.center,
@@ -285,65 +316,72 @@ class _CarModeScreenState extends State<CarModeScreen>
           maxLines: 1,
           overflow: TextOverflow.ellipsis,
           style: TextStyle(
-            fontSize: wide ? 30 : 26,
+            fontSize: compact ? 24 : (wide ? 30 : 26),
             height: 1.15,
             fontWeight: FontWeight.w700,
             color: Colors.white,
             decoration: TextDecoration.none,
           ),
         ),
-        const SizedBox(height: 3),
+        SizedBox(height: compact ? 2 : 3),
         Text(
           song.artist,
           maxLines: 1,
           overflow: TextOverflow.ellipsis,
-          style: const TextStyle(
-            fontSize: 17,
+          style: TextStyle(
+            fontSize: compact ? 15 : 17,
+            height: 1.2,
             color: _muted,
             decoration: TextDecoration.none,
           ),
         ),
-        if (_showLyrics) ...[
-          const SizedBox(height: 8),
-          _lyricLines(p, wide),
+        if (lyricsFit) ...[
+          SizedBox(height: compact ? 4 : 8),
+          _lyricLines(p, wide, compact),
         ],
-        SizedBox(height: wide ? 14 : 10),
-        _Progress(p: p),
-        SizedBox(height: wide ? 16 : 12),
-        _Transport(p: p, wide: wide),
-        SizedBox(height: wide ? 12 : 8),
+        SizedBox(height: compact ? 6 : (wide ? 14 : 10)),
+        _Progress(p: p, compact: compact),
+        SizedBox(height: compact ? 8 : (wide ? 16 : 12)),
+        _Transport(p: p, wide: wide, compact: compact),
+        SizedBox(height: compact ? 6 : (wide ? 12 : 10)),
+        _songActionRow(song, compact),
+        SizedBox(height: compact ? 6 : 8),
         _sourceRow(p),
       ],
     );
   }
 
   /// Two lyric lines: the one being sung and the next. Not a scrolling wall of
-  /// text -- the driver gets one glance, and a passenger gets context.
-  Widget _lyricLines(PlayerController p, bool wide) {
+  /// text -- the driver gets one glance, and a passenger gets context. Compact
+  /// layouts keep only the line being sung.
+  Widget _lyricLines(PlayerController p, bool wide, bool compact) {
     return StreamBuilder<Duration>(
       stream: p.positionStream,
       builder: (context, snap) {
         final pos = snap.data ?? Duration.zero;
         if (_lyrics.isEmpty) {
           // Placeholder rather than an empty gap: a blank band looks like a bug.
-          return const Text(
+          return Text(
             '暂无歌词',
             style: TextStyle(
-                fontSize: 16, color: _dim, decoration: TextDecoration.none),
+                fontSize: compact ? 15 : 16,
+                color: _dim,
+                decoration: TextDecoration.none),
           );
         }
         final i = activeLyricIndex(_lyrics, pos);
         final current = i >= 0 ? _lyrics[i].text : '';
-        final next = i + 1 < _lyrics.length ? _lyrics[i + 1].text : '';
+        final next = compact ? '' : (i + 1 < _lyrics.length ? _lyrics[i + 1].text : '');
         return Column(
           crossAxisAlignment: CrossAxisAlignment.start,
+          mainAxisSize: MainAxisSize.min,
           children: [
             Text(
               current.isEmpty ? '...' : current,
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
               style: TextStyle(
-                fontSize: wide ? 24 : 21,
+                fontSize: compact ? 19 : (wide ? 24 : 21),
                 height: 1.25,
                 fontWeight: FontWeight.w600,
                 color: Colors.white,
@@ -358,6 +396,7 @@ class _CarModeScreenState extends State<CarModeScreen>
                 overflow: TextOverflow.ellipsis,
                 style: const TextStyle(
                   fontSize: 17,
+                  height: 1.2,
                   color: _dim,
                   decoration: TextDecoration.none,
                 ),
@@ -367,6 +406,48 @@ class _CarModeScreenState extends State<CarModeScreen>
         );
       },
     );
+  }
+
+  /// Actions on the current track: like, add to playlist, download. Three equal
+  /// targets with words, never a bare icon-only popup menu.
+  Widget _songActionRow(Song song, bool compact) {
+    return Row(
+      children: [
+        Expanded(
+          child: _LikeActionButton(song: song, height: compact ? 54 : 56),
+        ),
+        const SizedBox(width: 8),
+        Expanded(
+          child: _CarActionButton(
+            icon: Icons.playlist_add_rounded,
+            label: '加歌单',
+            semanticLabel: '添加到歌单',
+            height: compact ? 54 : 56,
+            onTap: () => _openAddToPlaylist(song),
+          ),
+        ),
+        const SizedBox(width: 8),
+        Expanded(
+          child: _DownloadActionButton(
+            song: song,
+            height: compact ? 54 : 56,
+            onToast: _toast,
+          ),
+        ),
+      ],
+    );
+  }
+
+  void _toast(String message) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(SnackBar(
+        content: Text(message,
+            style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w600)),
+        behavior: SnackBarBehavior.floating,
+        duration: const Duration(milliseconds: 2200),
+      ));
   }
 
   /// Bottom action row: switch source, change play mode, toggle lyrics. Three
@@ -393,6 +474,200 @@ class _CarModeScreenState extends State<CarModeScreen>
         ),
       ],
     );
+  }
+
+  /// Add the playing track to a playlist: oversized rows in a dark sheet, plus
+  /// a pinned "new playlist" button so saving never depends on reaching the end
+  /// of a long list.
+  Future<void> _openAddToPlaylist(Song song) async {
+    final store = context.read<LibraryStore>();
+    unawaited(store.refresh());
+    await showModalBottomSheet<void>(
+      context: context,
+      backgroundColor: _bg,
+      isScrollControlled: true,
+      builder: (sheetContext) {
+        final maxH = MediaQuery.of(sheetContext).size.height * 0.86;
+        return SafeArea(
+          child: ConstrainedBox(
+            constraints: BoxConstraints(maxHeight: maxH),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(22, 20, 22, 8),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      const Text('添加到歌单',
+                          style: TextStyle(
+                              fontSize: 24,
+                              fontWeight: FontWeight.w700,
+                              color: Colors.white,
+                              decoration: TextDecoration.none)),
+                      const SizedBox(height: 4),
+                      Text('${song.name} · ${song.artist}',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                              fontSize: 16,
+                              color: _muted,
+                              decoration: TextDecoration.none)),
+                    ],
+                  ),
+                ),
+                Flexible(
+                  child: AnimatedBuilder(
+                    animation: store,
+                    builder: (context, _) {
+                      final list = store.playlists;
+                      if (list.isEmpty) {
+                        return const Padding(
+                          padding: EdgeInsets.symmetric(
+                              horizontal: 22, vertical: 28),
+                          child: Text('还没有歌单，点击下方新建一个',
+                              style: TextStyle(
+                                  fontSize: 19,
+                                  color: _muted,
+                                  decoration: TextDecoration.none)),
+                        );
+                      }
+                      return ListView.builder(
+                        shrinkWrap: true,
+                        itemCount: list.length,
+                        itemBuilder: (context, i) {
+                          final pl = list[i];
+                          return _addSheetRow(pl, song, sheetContext);
+                        },
+                      );
+                    },
+                  ),
+                ),
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(20, 10, 20, 16),
+                  child: GestureDetector(
+                    onTap: _addingToPlaylist
+                        ? null
+                        : () => _createAndAddToPlaylist(sheetContext, song),
+                    child: Container(
+                      height: 72,
+                      decoration: BoxDecoration(
+                        color: Colors.white,
+                        borderRadius: BorderRadius.circular(16),
+                      ),
+                      child: const Row(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: [
+                          Icon(Icons.add_rounded, size: 28, color: _bg),
+                          SizedBox(width: 8),
+                          Text('新建歌单并添加',
+                              style: TextStyle(
+                                  fontSize: 20,
+                                  fontWeight: FontWeight.w700,
+                                  color: _bg,
+                                  decoration: TextDecoration.none)),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  Widget _addSheetRow(
+      UserPlaylist pl, Song song, BuildContext sheetContext) {
+    return InkWell(
+      onTap: _addingToPlaylist
+          ? null
+          : () => _addToPlaylist(sheetContext, pl, song),
+      child: Container(
+        constraints: const BoxConstraints(minHeight: 76),
+        padding: const EdgeInsets.symmetric(horizontal: 22, vertical: 12),
+        child: Row(
+          children: [
+            const Icon(Icons.queue_music_rounded,
+                size: 28, color: Colors.white70),
+            const SizedBox(width: 16),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(pl.name,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                          fontSize: 20,
+                          fontWeight: FontWeight.w600,
+                          color: Colors.white,
+                          decoration: TextDecoration.none)),
+                  Text('${pl.count} 首',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                          fontSize: 15,
+                          height: 1.2,
+                          color: _dim,
+                          decoration: TextDecoration.none)),
+                ],
+              ),
+            ),
+            const SizedBox(width: 12),
+            const Icon(Icons.add_circle_outline_rounded,
+                size: 28, color: Colors.white70),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Future<void> _addToPlaylist(
+      BuildContext sheetContext, UserPlaylist pl, Song song) async {
+    if (_addingToPlaylist) return;
+    _addingToPlaylist = true;
+    var ok = false;
+    try {
+      ok = await context.read<LibraryStore>().addSong(pl.id, song);
+    } catch (_) {
+      ok = false;
+    } finally {
+      _addingToPlaylist = false;
+    }
+    if (!mounted) return;
+    if (sheetContext.mounted) Navigator.of(sheetContext).pop();
+    _toast(ok ? '已添加到「${pl.name}」' : '添加失败，请重试');
+  }
+
+  Future<void> _createAndAddToPlaylist(
+      BuildContext sheetContext, Song song) async {
+    if (_addingToPlaylist) return;
+    final store = context.read<LibraryStore>();
+    final name = await showDialog<String>(
+      context: sheetContext,
+      builder: (_) => const _PlaylistNameDialog(),
+    );
+    if (name == null || name.trim().isEmpty || !mounted) return;
+    _addingToPlaylist = true;
+    try {
+      final created = await store.create(name.trim());
+      final ok = await store.addSong(created.id, song);
+      if (!mounted) return;
+      if (sheetContext.mounted) Navigator.of(sheetContext).pop();
+      _toast(ok ? '已创建「${created.name}」并添加' : '创建成功但添加失败');
+    } catch (_) {
+      if (!mounted) return;
+      if (sheetContext.mounted) Navigator.of(sheetContext).pop();
+      _toast('创建失败，请重试');
+    } finally {
+      _addingToPlaylist = false;
+    }
   }
 
   /// Source switcher: one sheet, oversized rows, one tap to start playing.
@@ -500,20 +775,12 @@ class _CarModeScreenState extends State<CarModeScreen>
       }
       if (!mounted) return;
       if (songs.isEmpty) {
-        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
-          content: Text('这里还没有足够的数据'),
-          behavior: SnackBarBehavior.floating,
-        ));
+        _toast('这里还没有足够的数据');
         return;
       }
       await p.playQueue(songs, 0);
     } catch (e) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-          content: Text('切换失败：$e'),
-          behavior: SnackBarBehavior.floating,
-        ));
-      }
+      _toast('切换失败：$e');
     } finally {
       if (mounted) setState(() => _busy = false);
     }
@@ -541,11 +808,15 @@ class _CarModeScreenState extends State<CarModeScreen>
 }
 
 class _Progress extends StatelessWidget {
-  const _Progress({required this.p});
+  const _Progress({required this.p, this.compact = false});
   final PlayerController p;
+  final bool compact;
 
-  static const _time =
-      TextStyle(fontSize: 15, color: _muted, decoration: TextDecoration.none);
+  TextStyle get _time => TextStyle(
+      fontSize: compact ? 13 : 15,
+      height: 1.2,
+      color: _muted,
+      decoration: TextDecoration.none);
 
   @override
   Widget build(BuildContext context) {
@@ -558,17 +829,18 @@ class _Progress extends StatelessWidget {
         final elapsed = Duration(milliseconds: pos);
         final remaining = Duration(milliseconds: total) - elapsed;
         return Column(
+          mainAxisSize: MainAxisSize.min,
           children: [
             ClipRRect(
               borderRadius: BorderRadius.circular(6),
               child: LinearProgressIndicator(
                 value: v,
-                minHeight: 10,
+                minHeight: compact ? 8 : 10,
                 backgroundColor: Colors.white.withValues(alpha: 0.14),
                 valueColor: const AlwaysStoppedAnimation(Colors.white),
               ),
             ),
-            const SizedBox(height: 5),
+            SizedBox(height: compact ? 3 : 5),
             Row(
               mainAxisAlignment: MainAxisAlignment.spaceBetween,
               children: [
@@ -592,9 +864,11 @@ class _Progress extends StatelessWidget {
 }
 
 class _Transport extends StatelessWidget {
-  const _Transport({required this.p, required this.wide});
+  const _Transport(
+      {required this.p, required this.wide, this.compact = false});
   final PlayerController p;
   final bool wide;
+  final bool compact;
 
   @override
   Widget build(BuildContext context) {
@@ -603,16 +877,17 @@ class _Transport extends StatelessWidget {
       children: [
         _RoundButton(
           icon: Icons.skip_previous_rounded,
-          size: wide ? 80 : 72,
+          size: wide && !compact ? 80 : 72,
           iconSize: 40,
           filled: false,
           onTap: p.previous,
           semanticLabel: '上一首',
         ),
-        _PrimaryButton(p: p, size: wide ? 96 : 88),
+        _PrimaryButton(
+            p: p, size: wide && !compact ? 96 : (compact ? 80 : 88)),
         _RoundButton(
           icon: Icons.skip_next_rounded,
-          size: wide ? 80 : 72,
+          size: wide && !compact ? 80 : 72,
           iconSize: 40,
           filled: false,
           onTap: p.next,
@@ -775,6 +1050,280 @@ class _WideButton extends StatelessWidget {
           ],
         ),
       ),
+    );
+  }
+}
+
+/// Labelled, rounded button matching the dark car surface. Words stay visible
+/// so the driver never has to decode a glyph from the seat.
+class _CarActionButton extends StatelessWidget {
+  const _CarActionButton({
+    required this.icon,
+    required this.label,
+    required this.semanticLabel,
+    required this.onTap,
+    required this.height,
+    this.iconColor = Colors.white,
+    this.backgroundColor,
+    this.loading = false,
+  });
+
+  final IconData icon;
+  final String label;
+  final String semanticLabel;
+  final VoidCallback? onTap;
+  final double height;
+  final Color iconColor;
+  final Color? backgroundColor;
+  final bool loading;
+
+  @override
+  Widget build(BuildContext context) {
+    return Semantics(
+      button: true,
+      label: semanticLabel,
+      child: GestureDetector(
+        onTap: onTap,
+        child: Container(
+          height: height,
+          padding: const EdgeInsets.symmetric(horizontal: 6),
+          decoration: BoxDecoration(
+            color: backgroundColor ?? Colors.white.withValues(alpha: 0.10),
+            borderRadius: BorderRadius.circular(14),
+          ),
+          child: Row(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              if (loading)
+                const SizedBox(
+                  width: 20,
+                  height: 20,
+                  child: CircularProgressIndicator(
+                      strokeWidth: 2.5, color: Colors.white),
+                )
+              else
+                Icon(icon, size: 23, color: iconColor),
+              const SizedBox(width: 6),
+              Flexible(
+                child: Text(label,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                        fontSize: 16,
+                        fontWeight: FontWeight.w600,
+                        color: Colors.white,
+                        decoration: TextDecoration.none)),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _LikeActionButton extends StatefulWidget {
+  const _LikeActionButton({required this.song, required this.height});
+
+  final Song song;
+  final double height;
+
+  @override
+  State<_LikeActionButton> createState() => _LikeActionButtonState();
+}
+
+class _LikeActionButtonState extends State<_LikeActionButton> {
+  bool _busy = false;
+
+  Future<void> _toggle() async {
+    if (_busy) return;
+    setState(() => _busy = true);
+    try {
+      await context.read<LibraryStore>().toggleLike(widget.song);
+    } catch (_) {
+      // The heart keeps its last confirmed state; tapping again retries.
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final liked = context.watch<LibraryStore>().isLiked(widget.song);
+    return _CarActionButton(
+      icon: liked ? Icons.favorite_rounded : Icons.favorite_border_rounded,
+      label: liked ? '已喜欢' : '喜欢',
+      semanticLabel: liked ? '取消喜欢' : '喜欢',
+      height: widget.height,
+      iconColor: liked ? const Color(0xFFFF4D55) : Colors.white,
+      backgroundColor: liked
+          ? const Color(0xFFE5484D).withValues(alpha: 0.24)
+          : null,
+      onTap: _busy ? null : _toggle,
+    );
+  }
+}
+
+class _DownloadActionButton extends StatefulWidget {
+  const _DownloadActionButton({
+    required this.song,
+    required this.height,
+    required this.onToast,
+  });
+
+  final Song song;
+  final double height;
+  final ValueChanged<String> onToast;
+
+  @override
+  State<_DownloadActionButton> createState() => _DownloadActionButtonState();
+}
+
+class _DownloadActionButtonState extends State<_DownloadActionButton> {
+  bool _busy = false;
+
+  Future<void> _download() async {
+    if (_busy) return;
+    final embedLyric = context.read<SettingsStore>().downloadLyric;
+    final engine = context.read<LibraryStore>().engine;
+    setState(() => _busy = true);
+    var message = '下载失败，请重试';
+    try {
+      final res =
+          await engine.download(widget.song, embedLyric: embedLyric);
+      if (res.ok) {
+        message = res.skipped
+            ? '这首歌已在本地'
+            : (res.sizeText.isEmpty
+                ? '已下载'
+                : '已下载 ${res.sizeText}');
+      }
+    } catch (_) {
+      message = '下载失败，请重试';
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+    widget.onToast(message);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return _CarActionButton(
+      icon: Icons.download_rounded,
+      label: _busy ? '下载中' : '下载',
+      semanticLabel: _busy ? '正在下载当前歌曲' : '下载当前歌曲',
+      height: widget.height,
+      loading: _busy,
+      onTap: _busy ? null : _download,
+    );
+  }
+}
+
+/// Car-sized name prompt: 24sp field and two 60dp buttons instead of a small
+/// desktop-style alert that is hard to hit from a mount.
+class _PlaylistNameDialog extends StatefulWidget {
+  const _PlaylistNameDialog();
+
+  @override
+  State<_PlaylistNameDialog> createState() => _PlaylistNameDialogState();
+}
+
+class _PlaylistNameDialogState extends State<_PlaylistNameDialog> {
+  final TextEditingController _controller = TextEditingController();
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  void _submit() {
+    final v = _controller.text.trim();
+    if (v.isEmpty) return;
+    Navigator.of(context).pop(v);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final canSubmit = _controller.text.trim().isNotEmpty;
+    return AlertDialog(
+      backgroundColor: const Color(0xFF151518),
+      shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(22)),
+      titlePadding: const EdgeInsets.fromLTRB(26, 24, 26, 12),
+      contentPadding: const EdgeInsets.fromLTRB(26, 0, 26, 8),
+      actionsPadding: const EdgeInsets.fromLTRB(20, 12, 20, 20),
+      title: const Text('新建歌单',
+          style: TextStyle(
+              fontSize: 24,
+              fontWeight: FontWeight.w700,
+              color: Colors.white)),
+      content: SizedBox(
+        width: 420,
+        child: TextField(
+          controller: _controller,
+          autofocus: true,
+          onChanged: (_) => setState(() {}),
+          onSubmitted: (_) => _submit(),
+          textInputAction: TextInputAction.done,
+          style: const TextStyle(fontSize: 24, color: Colors.white),
+          cursorColor: Colors.white,
+          decoration: InputDecoration(
+            hintText: '输入歌单名称',
+            hintStyle: const TextStyle(fontSize: 22, color: _dim),
+            filled: true,
+            fillColor: Colors.white.withValues(alpha: 0.08),
+            contentPadding:
+                const EdgeInsets.symmetric(horizontal: 20, vertical: 20),
+            border: OutlineInputBorder(
+              borderRadius: BorderRadius.circular(14),
+              borderSide: BorderSide.none,
+            ),
+          ),
+        ),
+      ),
+      actions: [
+        Row(
+          children: [
+            Expanded(
+              child: SizedBox(
+                height: 60,
+                child: TextButton(
+                  style: TextButton.styleFrom(
+                    backgroundColor: Colors.white.withValues(alpha: 0.10),
+                    shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(14)),
+                  ),
+                  onPressed: () => Navigator.of(context).pop(),
+                  child: const Text('取消',
+                      style: TextStyle(fontSize: 20, color: Colors.white)),
+                ),
+              ),
+            ),
+            const SizedBox(width: 14),
+            Expanded(
+              child: SizedBox(
+                height: 60,
+                child: FilledButton(
+                  style: FilledButton.styleFrom(
+                    backgroundColor: Colors.white,
+                    foregroundColor: _bg,
+                    disabledBackgroundColor:
+                        Colors.white.withValues(alpha: 0.16),
+                    disabledForegroundColor: Colors.white38,
+                    shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(14)),
+                  ),
+                  onPressed: canSubmit ? _submit : null,
+                  child: const Text('创建',
+                      style: TextStyle(
+                          fontSize: 20, fontWeight: FontWeight.w700)),
+                ),
+              ),
+            ),
+          ],
+        ),
+      ],
     );
   }
 }

@@ -845,7 +845,7 @@ func RunServer(port int) error {
 		writeJSON(w, ListBackups())
 	})
 
-mux.HandleFunc("/library/save-backup", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/library/save-backup", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			http.Error(w, "method not allowed", 405)
 			return
@@ -863,7 +863,7 @@ mux.HandleFunc("/library/save-backup", func(w http.ResponseWriter, r *http.Reque
 		writeJSON(w, map[string]any{"ok": true, "path": path})
 	})
 
-mux.HandleFunc("/library/read-backup", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/library/read-backup", func(w http.ResponseWriter, r *http.Request) {
 		raw, err := ReadBackup(r.URL.Query().Get("path"))
 		if err != nil {
 			writeJSON(w, map[string]any{"ok": false, "error": err.Error()})
@@ -897,8 +897,8 @@ mux.HandleFunc("/library/read-backup", func(w http.ResponseWriter, r *http.Reque
 
 	mux.HandleFunc("/settings", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, map[string]any{
-			"downloadDir":  defaultDownloadDir(),
-			"libraryPath":  libraryPath(),
+			"downloadDir": defaultDownloadDir(),
+			"libraryPath": libraryPath(),
 			"libraryError": func() string {
 				if v, ok := lastSaveErr.Load().(string); ok {
 					return v
@@ -1072,6 +1072,8 @@ mux.HandleFunc("/library/read-backup", func(w http.ResponseWriter, r *http.Reque
 		}
 		writeJSON(w, out)
 	})
+
+	registerSyncRoutes(mux)
 
 	addr := fmt.Sprintf("127.0.0.1:%d", port)
 	ln, err := net.Listen("tcp", addr)

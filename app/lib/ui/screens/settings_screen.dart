@@ -15,6 +15,7 @@ import '../../core/theme_store.dart';
 import '../../core/update_service.dart';
 import '../responsive.dart';
 import '../widgets/update_banner.dart';
+import '../widgets/fnos_sync_section.dart';
 import 'equalizer_screen.dart';
 import 'theme_screen.dart';
 
@@ -273,6 +274,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
     final body = ListView(
         padding: const EdgeInsets.only(bottom: 32),
         children: [
+          _group('云同步'),
+          const FnosSyncSection(),
           _group('外观'),
           ListTile(
             leading: const Icon(Icons.palette_outlined, size: 22),

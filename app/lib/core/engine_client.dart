@@ -323,6 +323,80 @@ class EngineClient {
     return raw is Map<String, dynamic> ? raw : <String, dynamic>{};
   }
 
+  // ---- fnOS WebDAV playlist/liked sync ----
+
+  /// Reads persisted sync settings (never includes the password).
+  Future<Map<String, dynamic>> syncConfig() async {
+    return _syncRequest('GET', '/sync/config', null,
+        const Duration(seconds: 15));
+  }
+
+  /// Logs in with only account and password; the server address comes from the
+  /// engine's saved configuration (built-in default on first login).
+  Future<Map<String, dynamic>> loginSync({
+    required String username,
+    required String password,
+  }) {
+    return _syncRequest('POST', '/sync/login', {
+      'username': username,
+      'password': password,
+    }, const Duration(seconds: 75));
+  }
+
+  /// Edits saved sync settings. Omitted fields stay unchanged; an empty
+  /// [password] keeps the saved password.
+  Future<Map<String, dynamic>> saveSyncConfig({
+    String? url,
+    String? folder,
+    String? username,
+    String? password,
+    bool? autoSync,
+  }) {
+    return _syncRequest('POST', '/sync/config', {
+      if (url != null) 'url': url,
+      if (folder != null) 'folder': folder,
+      if (username != null) 'username': username,
+      if (password != null && password.isNotEmpty) 'password': password,
+      if (autoSync != null) 'autoSync': autoSync,
+    }, const Duration(seconds: 75));
+  }
+
+  /// Runs a bidirectional sync right now.
+  Future<Map<String, dynamic>> runSync() {
+    return _syncRequest('POST', '/sync/run', const {},
+        const Duration(seconds: 120));
+  }
+
+  /// Clears saved account and password on this device.
+  Future<Map<String, dynamic>> logoutSync() {
+    return _syncRequest(
+        'POST', '/sync/logout', const {}, const Duration(seconds: 25));
+  }
+
+  Future<Map<String, dynamic>> _syncRequest(String method, String path,
+      Map<String, dynamic>? body, Duration timeout) async {
+    final uri = _uri(path);
+    final http.Response r;
+    if (method == 'GET') {
+      r = await http.get(uri).timeout(timeout);
+    } else {
+      r = await http
+          .post(
+            uri,
+            headers: {'Content-Type': 'application/json'},
+            body: jsonEncode(body ?? const {}),
+          )
+          .timeout(timeout);
+    }
+    if (r.statusCode != 200) {
+      throw EngineException('请求失败 (HTTP ${r.statusCode})');
+    }
+    final raw = jsonDecode(utf8.decode(r.bodyBytes));
+    if (raw is Map<String, dynamic>) return raw;
+    if (raw is Map) return raw.cast<String, dynamic>();
+    return <String, dynamic>{'ok': false, 'error': '同步服务返回格式异常'};
+  }
+
   /// POST with the body sent verbatim rather than JSON-encoded.
   Future<dynamic> _postRaw(String path, String body) async {
     final r = await http

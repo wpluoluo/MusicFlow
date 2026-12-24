@@ -14,8 +14,8 @@ import (
 // ---- persisted library: playlists + liked songs ----
 
 type PlaylistTrack struct {
-	Song     Song  `json:"song"`
-	AddedAt  int64 `json:"addedAt"`
+	Song    Song  `json:"song"`
+	AddedAt int64 `json:"addedAt"`
 }
 
 type UserPlaylist struct {
@@ -32,6 +32,10 @@ type Library struct {
 	Liked     []PlaylistTrack `json:"liked"`
 	Recent    []PlaylistTrack `json:"recent"`
 	Taste     TasteProfile    `json:"taste"`
+	// SyncRemoved keeps deletion tombstones for NAS sync so removed songs or
+	// playlists do not come back from another device. Stripped from manual
+	// backup exports and ignored on manual imports.
+	SyncRemoved *SyncTombstones `json:"syncRemoved,omitempty"`
 }
 
 var (
@@ -173,10 +177,10 @@ func CreatePlaylist(name string) UserPlaylist {
 	defer libMu.Unlock()
 	lib := loadLibraryLocked()
 	now := time.Now().UnixMilli()
-	// The id is timestamp plus a counter, and the first matching id is the one
-	// every later call edits. Deleting a playlist shrank the counter, so
-	// create/delete/create inside one second minted an id another playlist
-	// still held and edits went to the wrong one. Skip ids that are taken.
+	// The id starts with timestamp plus a counter, and skips ids already taken
+	// locally. A random suffix keeps two devices that create their first
+	// playlist in the same second from minting the same id and merging unrelated
+	// playlists together during cloud sync.
 	used := make(map[string]bool, len(lib.Playlists))
 	for _, existing := range lib.Playlists {
 		used[existing.ID] = true
@@ -184,7 +188,7 @@ func CreatePlaylist(name string) UserPlaylist {
 	prefix := "pl-" + time.Now().Format("20060102150405") + "-"
 	id := ""
 	for n := len(lib.Playlists) + 1; ; n++ {
-		if id = prefix + itoa(n); !used[id] {
+		if id = prefix + itoa(n) + "-" + randomHex(3); !used[id] {
 			break
 		}
 	}
@@ -196,6 +200,9 @@ func CreatePlaylist(name string) UserPlaylist {
 	}
 	if p.Name == "" {
 		p.Name = "新建歌单"
+	}
+	if lib.SyncRemoved != nil {
+		lib.SyncRemoved.Playlists = removeTombstonesForPlaylist(lib.SyncRemoved.Playlists, p.ID)
 	}
 	lib.Playlists = append(lib.Playlists, p)
 	_ = saveLibraryLocked(lib)
@@ -250,6 +257,8 @@ func DeletePlaylist(id string) bool {
 		return false
 	}
 	lib.Playlists = out
+	ensureSyncTombstones(&lib)
+	lib.SyncRemoved.Playlists = upsertTombstone(lib.SyncRemoved.Playlists, SyncTombstoneEntry{Ref: id, At: time.Now().UnixMilli()})
 	_ = saveLibraryLocked(lib)
 	return true
 }
@@ -269,10 +278,14 @@ func AddToPlaylist(id string, song Song) bool {
 				return true // already present
 			}
 		}
+		now := time.Now().UnixMilli()
 		lib.Playlists[i].Tracks = append(lib.Playlists[i].Tracks, PlaylistTrack{
-			Song: song, AddedAt: time.Now().UnixMilli(),
+			Song: song, AddedAt: now,
 		})
-		lib.Playlists[i].UpdatedAt = time.Now().UnixMilli()
+		lib.Playlists[i].UpdatedAt = now
+		if lib.SyncRemoved != nil {
+			lib.SyncRemoved.Tracks = removeTrackTombstones(lib.SyncRemoved.Tracks, id, trackGroupKey(song))
+		}
 		// Deliberately no cover inheritance: a user playlist has no artwork of
 		// its own, and copying the first song's cover made it look like that
 		// album had been chosen. An empty cover renders as a vinyl record.
@@ -294,9 +307,11 @@ func RemoveFromPlaylist(id string, song Song) bool {
 		}
 		out := lib.Playlists[i].Tracks[:0]
 		removed := false
+		var removedTracks []PlaylistTrack
 		for _, t := range lib.Playlists[i].Tracks {
 			if t.Song.key() == song.key() {
 				removed = true
+				removedTracks = append(removedTracks, t)
 				continue
 			}
 			out = append(out, t)
@@ -304,8 +319,15 @@ func RemoveFromPlaylist(id string, song Song) bool {
 		if !removed {
 			return false
 		}
+		now := time.Now().UnixMilli()
 		lib.Playlists[i].Tracks = out
-		lib.Playlists[i].UpdatedAt = time.Now().UnixMilli()
+		lib.Playlists[i].UpdatedAt = now
+		ensureSyncTombstones(&lib)
+		for _, t := range removedTracks {
+			lib.SyncRemoved.Tracks = upsertTrackTombstone(lib.SyncRemoved.Tracks, SyncTombstoneEntry{
+				PlID: id, Ref: t.Song.key(), Group: trackGroupKey(t.Song), Dur: t.Song.Duration, At: now,
+			})
+		}
 		_ = saveLibraryLocked(lib)
 		return true
 	}
@@ -321,11 +343,19 @@ func ToggleLike(song Song) bool {
 	for i, t := range lib.Liked {
 		if t.Song.key() == song.key() {
 			lib.Liked = append(lib.Liked[:i], lib.Liked[i+1:]...)
+			ensureSyncTombstones(&lib)
+			lib.SyncRemoved.Liked = upsertTombstone(lib.SyncRemoved.Liked, SyncTombstoneEntry{
+				Ref: t.Song.key(), Group: trackGroupKey(song), Dur: t.Song.Duration, At: time.Now().UnixMilli(),
+			})
 			_ = saveLibraryLocked(lib)
 			return false
 		}
 	}
-	lib.Liked = append([]PlaylistTrack{{Song: song, AddedAt: time.Now().UnixMilli()}}, lib.Liked...)
+	now := time.Now().UnixMilli()
+	if lib.SyncRemoved != nil {
+		lib.SyncRemoved.Liked = removeGroupTombstones(lib.SyncRemoved.Liked, trackGroupKey(song))
+	}
+	lib.Liked = append([]PlaylistTrack{{Song: song, AddedAt: now}}, lib.Liked...)
 	_ = saveLibraryLocked(lib)
 	return true
 }

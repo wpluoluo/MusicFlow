@@ -14,7 +14,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 /// version and the assets carry the installers.
 const updateRepo = 'wpluoluo/MusicFlow';
 const updateApiUrl = 'https://api.github.com/repos/$updateRepo/releases/latest';
-const kFallbackAppVersion = '1.0.5';
+const kFallbackAppVersion = '1.0.6';
 
 /// GitHub 加速镜像，统一按“前缀反代”使用：把完整 GitHub 地址直接拼在镜像地址
 /// 后面，release 查询与安装包下载走同一条规则。
@@ -452,6 +452,13 @@ class UpdateService extends ChangeNotifier {
         if (r == 'started') return null;
         if (r == 'permission') {
           return '请在系统设置中允许本应用安装未知应用，然后再点一次更新';
+        }
+        if (r != null && r.startsWith('manual:')) {
+          final name = r.substring('manual:'.length);
+          return '系统安装会话已满，安装包已保存到「下载（Download）/MusicFlow」文件夹中的 $name，请用文件管理器打开它安装（也可重启手机后再点更新）';
+        }
+        if ((r ?? '').contains('Too many active sessions')) {
+          return '系统安装会话已满，请重启手机后再试，或用浏览器下载安装包手动覆盖安装';
         }
         return '无法启动安装：${r ?? '未知错误'}';
       } catch (e) {

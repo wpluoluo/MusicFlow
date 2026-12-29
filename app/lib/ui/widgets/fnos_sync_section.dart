@@ -86,11 +86,10 @@ class _FnosSyncSectionState extends State<FnosSyncSection> {
   Future<void> _openLoginDialog() async {
     if (!mounted || _loginDialogOpen) return;
     _loginDialogOpen = true;
-    final url = (_cfg?['url'] ?? '').toString();
     final ok = await showDialog<bool>(
       context: context,
       barrierDismissible: true,
-      builder: (_) => _FnosLoginDialog(serverUrl: url),
+      builder: (_) => const _FnosLoginDialog(),
     );
     _loginDialogOpen = false;
     if (ok == true && mounted) {
@@ -181,9 +180,9 @@ class _FnosSyncSectionState extends State<FnosSyncSection> {
     final ok = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: const Text('退出飞牛同步？', style: TextStyle(fontSize: 16)),
+        title: const Text('退出云同步？', style: TextStyle(fontSize: 16)),
         content: const Text(
-          '将清除本机保存的账户和密码；本机歌单与飞牛上的文件都不会被删除。\n下次进入系统设置时会再次提示登录。',
+          '将清除本机保存的账户和密码；本机歌单与已同步到云端的文件都不会被删除。\n下次进入系统设置时会再次提示登录。',
           style: TextStyle(fontSize: 13, height: 1.5),
         ),
         actions: [
@@ -206,7 +205,7 @@ class _FnosSyncSectionState extends State<FnosSyncSection> {
       if (!mounted) return;
       if (r['ok'] == true) {
         setState(() => _cfg = r);
-        _toast('已退出飞牛同步');
+        _toast('已退出云同步');
       } else {
         _toast((r['error'] as String?) ?? '退出登录失败');
       }
@@ -237,14 +236,14 @@ class _FnosSyncSectionState extends State<FnosSyncSection> {
     if (_cfg == null && !_loadFailed) {
       body = ListTile(
         leading: Icon(Icons.cloud_sync_outlined, size: 22, color: secondary),
-        title: const Text('飞牛云同步', style: TextStyle(fontSize: 14.5)),
+        title: const Text('云同步', style: TextStyle(fontSize: 14.5)),
         subtitle: Text('正在读取同步状态…',
             style: TextStyle(fontSize: 12, color: secondary)),
       );
     } else if (_loadFailed) {
       body = ListTile(
         leading: Icon(Icons.cloud_off_outlined, size: 22, color: secondary),
-        title: const Text('飞牛云同步', style: TextStyle(fontSize: 14.5)),
+        title: const Text('云同步', style: TextStyle(fontSize: 14.5)),
         subtitle: Text('同步服务暂未响应，点击重试',
             style: TextStyle(fontSize: 12, color: secondary)),
         trailing: const Icon(Icons.refresh_rounded, size: 20),
@@ -253,8 +252,8 @@ class _FnosSyncSectionState extends State<FnosSyncSection> {
     } else if (!_loggedIn) {
       body = ListTile(
         leading: Icon(Icons.cloud_sync_outlined, size: 22, color: secondary),
-        title: const Text('飞牛云同步', style: TextStyle(fontSize: 14.5)),
-        subtitle: Text('未登录 · 用自己的飞牛同步歌单与喜欢',
+        title: const Text('云同步', style: TextStyle(fontSize: 14.5)),
+        subtitle: Text('未登录 · 登录后同步歌单与喜欢',
             style: TextStyle(fontSize: 12, color: secondary)),
         trailing: FilledButton.tonal(
           key: const Key('sync_login_entry'),
@@ -274,7 +273,7 @@ class _FnosSyncSectionState extends State<FnosSyncSection> {
           ListTile(
             leading: Icon(Icons.cloud_done_rounded,
                 size: 22, color: scheme.primary),
-            title: Text('飞牛云同步 · ${_cfg!['username']}',
+            title: Text('云同步 · ${_cfg!['username']}',
                 style: const TextStyle(fontSize: 14.5),
                 overflow: TextOverflow.ellipsis),
             subtitle: Text(_statusLine(),
@@ -288,7 +287,7 @@ class _FnosSyncSectionState extends State<FnosSyncSection> {
                 )),
             trailing: IconButton(
               key: const Key('sync_edit_entry'),
-              tooltip: '编辑账户与服务',
+              tooltip: '编辑同步设置',
               onPressed: _busy ? null : _openEditDialog,
               icon: const Icon(Icons.edit_outlined, size: 20),
             ),
@@ -349,11 +348,10 @@ class _FnosSyncSectionState extends State<FnosSyncSection> {
   }
 }
 
-/// Login dialog: strictly two text fields — account and password. The server
-/// address is never an input here, only a read-only caption.
+/// Login dialog: strictly two text fields — account and password. Never shows
+/// a brand name, server host or any address hint.
 class _FnosLoginDialog extends StatefulWidget {
-  const _FnosLoginDialog({required this.serverUrl});
-  final String serverUrl;
+  const _FnosLoginDialog();
 
   @override
   State<_FnosLoginDialog> createState() => _FnosLoginDialogState();
@@ -378,7 +376,7 @@ class _FnosLoginDialogState extends State<_FnosLoginDialog> {
     final u = _userCtrl.text.trim();
     final p = _passCtrl.text;
     if (u.isEmpty || p.isEmpty) {
-      setState(() => _error = '请输入飞牛账户和密码');
+      setState(() => _error = '请输入账户和密码');
       return;
     }
     setState(() {
@@ -409,13 +407,8 @@ class _FnosLoginDialogState extends State<_FnosLoginDialog> {
 
   @override
   Widget build(BuildContext context) {
-    final uri = Uri.tryParse(widget.serverUrl);
-    final hostLabel = uri != null && uri.host.isNotEmpty
-        ? uri.host
-        : '飞牛 NAS';
-
     return AlertDialog(
-      title: const Text('登录飞牛同步', style: TextStyle(fontSize: 17)),
+      title: const Text('云同步登录', style: TextStyle(fontSize: 17)),
       content: ConstrainedBox(
         constraints: const BoxConstraints(maxWidth: 380),
         child: SingleChildScrollView(
@@ -424,7 +417,7 @@ class _FnosLoginDialogState extends State<_FnosLoginDialog> {
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               Text(
-                '使用飞牛账户密码登录，同步歌单与喜欢。地址已内置，无需填写。',
+                '登录后同步歌单与喜欢',
                 style: TextStyle(
                     fontSize: 12,
                     height: 1.45,
@@ -444,7 +437,7 @@ class _FnosLoginDialogState extends State<_FnosLoginDialog> {
                 textInputAction: TextInputAction.next,
                 decoration: const InputDecoration(
                   labelText: '账户',
-                  hintText: '飞牛账户名',
+                  hintText: '请输入账户',
                   prefixIcon: Icon(Icons.person_outline_rounded),
                   border: OutlineInputBorder(),
                 ),
@@ -461,7 +454,7 @@ class _FnosLoginDialogState extends State<_FnosLoginDialog> {
                 onSubmitted: (_) => _submit(),
                 decoration: InputDecoration(
                   labelText: '密码',
-                  hintText: '飞牛账户密码',
+                  hintText: '请输入密码',
                   prefixIcon: const Icon(Icons.lock_outline_rounded),
                   border: const OutlineInputBorder(),
                   suffixIcon: IconButton(
@@ -474,14 +467,6 @@ class _FnosLoginDialogState extends State<_FnosLoginDialog> {
                   ),
                 ),
               ),
-              const SizedBox(height: 10),
-              Text('服务器：$hostLabel（可在登录后的编辑设置中修改）',
-                  style: TextStyle(
-                      fontSize: 11,
-                      color: Theme.of(context)
-                          .colorScheme
-                          .onSurface
-                          .withValues(alpha: 0.42))),
               if (_error != null) ...[
                 const SizedBox(height: 10),
                 Text(_error!,
@@ -601,7 +586,7 @@ class _FnosEditDialogState extends State<_FnosEditDialog> {
   @override
   Widget build(BuildContext context) {
     return AlertDialog(
-      title: const Text('编辑飞牛同步设置', style: TextStyle(fontSize: 17)),
+      title: const Text('编辑同步设置', style: TextStyle(fontSize: 17)),
       content: ConstrainedBox(
         constraints: const BoxConstraints(maxWidth: 400),
         child: SingleChildScrollView(
@@ -675,7 +660,7 @@ class _FnosEditDialogState extends State<_FnosEditDialog> {
                   controller: _folderCtrl,
                   enabled: !_busy,
                   decoration: const InputDecoration(
-                    labelText: '飞牛上的同步目录',
+                    labelText: '同步目录',
                     helperText: '不存在时会自动创建，默认 MusicFlow',
                     border: OutlineInputBorder(),
                   ),

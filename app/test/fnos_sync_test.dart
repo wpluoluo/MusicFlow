@@ -75,7 +75,7 @@ class _SyncFakeEngine extends EngineClient {
     loginCalls++;
     lastLoginArgs = {'username': username, 'password': password};
     if (password != 'good-pass') {
-      return {'ok': false, 'error': '飞牛账户或密码错误，请重试'};
+      return {'ok': false, 'error': '账户或密码错误，请重试'};
     }
     loggedIn = true;
     this.username = username;
@@ -167,28 +167,32 @@ void main() {
     await tester.pumpWidget(_wrap(engine, const SettingsScreen()));
     await _pumpSteps(tester);
 
-    expect(find.text('飞牛云同步'), findsOneWidget);
-    expect(find.text('登录飞牛同步'), findsOneWidget);
+    expect(find.widgetWithText(ListTile, '云同步'), findsOneWidget);
+    expect(find.text('云同步登录'), findsOneWidget);
     expect(find.byType(TextField), findsNWidgets(2));
     expect(find.byKey(const Key('sync_login_username')), findsOneWidget);
     expect(find.byKey(const Key('sync_login_password')), findsOneWidget);
-    // No address input anywhere in the login dialog.
-    expect(find.widgetWithText(TextField, '服务器'), findsNothing);
-    expect(find.textContaining('WebDAV 服务器地址'), findsNothing);
+    // Login dialog must never show a brand name or any server address text.
+    expect(find.textContaining('飞牛'), findsNothing);
+    expect(find.textContaining('fnos'), findsNothing);
+    expect(find.textContaining('dav.'), findsNothing);
+    expect(find.textContaining('服务器'), findsNothing);
+    expect(find.textContaining('地址'), findsNothing);
+    expect(find.textContaining('WebDAV'), findsNothing);
 
     // Cancel: dialog closes, card keeps a manual login entry, no re-popup loop.
     await tester.tap(find.byKey(const Key('sync_login_cancel')));
     await _pumpSteps(tester);
-    expect(find.text('登录飞牛同步'), findsNothing);
+    expect(find.text('云同步登录'), findsNothing);
     expect(find.byKey(const Key('sync_login_entry')), findsOneWidget);
 
     await _pumpSteps(tester, 20);
-    expect(find.text('登录飞牛同步'), findsNothing);
+    expect(find.text('云同步登录'), findsNothing);
 
     // Tapping 登录 opens it again manually.
     await tester.tap(find.byKey(const Key('sync_login_entry')));
     await _pumpSteps(tester);
-    expect(find.text('登录飞牛同步'), findsOneWidget);
+    expect(find.text('云同步登录'), findsOneWidget);
     expect(find.byType(TextField), findsNWidgets(2));
   });
 
@@ -197,7 +201,7 @@ void main() {
     final engine = _SyncFakeEngine(loggedIn: false);
     await tester.pumpWidget(_wrap(engine, const SettingsScreen()));
     await _pumpSteps(tester);
-    expect(find.text('登录飞牛同步'), findsOneWidget);
+    expect(find.text('云同步登录'), findsOneWidget);
 
     await tester.enterText(
         find.byKey(const Key('sync_login_username')), 'alice');
@@ -206,9 +210,10 @@ void main() {
     await tester.tap(find.byKey(const Key('sync_login_submit')));
     await _pumpSteps(tester);
 
-    expect(find.text('登录飞牛同步'), findsOneWidget);
+    expect(find.text('云同步登录'), findsOneWidget);
     expect(find.byKey(const Key('sync_login_error')), findsOneWidget);
-    expect(find.textContaining('飞牛账户或密码错误'), findsOneWidget);
+    expect(find.textContaining('账户或密码错误'), findsOneWidget);
+    expect(find.textContaining('飞牛'), findsNothing);
     expect(engine.loginCalls, 1);
     expect(engine.runSyncCalls, 0);
     // Login request carried only account and password (no URL field).
@@ -219,8 +224,8 @@ void main() {
     await tester.tap(find.byKey(const Key('sync_login_submit')));
     await _pumpSteps(tester, 20);
 
-    expect(find.text('登录飞牛同步'), findsNothing);
-    expect(find.textContaining('飞牛云同步 · alice'), findsOneWidget);
+    expect(find.text('云同步登录'), findsNothing);
+    expect(find.textContaining('云同步 · alice'), findsOneWidget);
     expect(engine.loginCalls, 2);
     expect(engine.runSyncCalls, 1);
     expect(engine.libraryCalls, greaterThan(0));
@@ -237,8 +242,8 @@ void main() {
     await _pumpSteps(tester, 20);
 
     // Already logged in: no login popup, one entry auto-sync ran.
-    expect(find.text('登录飞牛同步'), findsNothing);
-    expect(find.textContaining('飞牛云同步 · alice'), findsOneWidget);
+    expect(find.text('云同步登录'), findsNothing);
+    expect(find.textContaining('云同步 · alice'), findsOneWidget);
     expect(engine.runSyncCalls, 1);
 
     await tester.tap(find.byKey(const Key('sync_now_button')));
@@ -253,7 +258,7 @@ void main() {
     // Edit without touching password keeps stored password.
     await tester.tap(find.byKey(const Key('sync_edit_entry')));
     await _pumpSteps(tester);
-    expect(find.text('编辑飞牛同步设置'), findsOneWidget);
+    expect(find.text('编辑同步设置'), findsOneWidget);
     expect(find.byType(TextField), findsNWidgets(2));
 
     // Changing account without password is rejected inline.
@@ -279,7 +284,7 @@ void main() {
 
     await tester.tap(find.byKey(const Key('sync_edit_save')));
     await _pumpSteps(tester, 16);
-    expect(find.text('编辑飞牛同步设置'), findsNothing);
+    expect(find.text('编辑同步设置'), findsNothing);
     expect(engine.saveConfigCalls, 2);
     expect(engine.lastSaveArgs!.containsKey('password'), isFalse);
     expect(engine.savedPass, 'stored-secret');
@@ -287,13 +292,13 @@ void main() {
     // Logout asks for confirmation then clears credentials without auto-popup.
     await tester.tap(find.byKey(const Key('sync_logout_button')));
     await _pumpSteps(tester);
-    expect(find.text('退出飞牛同步？'), findsOneWidget);
+    expect(find.text('退出云同步？'), findsOneWidget);
     await tester.tap(find.byKey(const Key('sync_logout_confirm')));
     await _pumpSteps(tester, 16);
     expect(engine.logoutCalls, 1);
     expect(engine.savedPass, isEmpty);
     expect(find.byKey(const Key('sync_login_entry')), findsOneWidget);
-    expect(find.text('登录飞牛同步'), findsNothing);
+    expect(find.text('云同步登录'), findsNothing);
   });
 
   testWidgets('窄屏 360x640 下登录弹窗与已登录卡片无布局溢出', (tester) async {
@@ -309,7 +314,7 @@ void main() {
     final loggedIn = _SyncFakeEngine(loggedIn: true)
       ..username = 'alice'
       ..savedPass = 'x'
-      ..lastError = '飞牛尚未放行远程 WebDAV，请检查设置中的开关与重连状态';
+      ..lastError = '尚未放行远程 WebDAV，请检查设置中的开关与重连状态';
     await tester.pumpWidget(_wrap(loggedIn, const SettingsScreen()));
     await _pumpSteps(tester, 20);
     expect(find.byType(FnosSyncSection), findsOneWidget);

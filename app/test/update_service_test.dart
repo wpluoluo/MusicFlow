@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:crypto/crypto.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
@@ -472,5 +473,80 @@ void main() {
     // Only the pre-existing directory remains; no .part leftovers.
     expect(dir.listSync(), hasLength(1));
     svc.dispose();
+  });
+
+  group('Android install() native result mapping', () {
+    const channel = MethodChannel('musicflow/native');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+
+    tearDown(() async {
+      messenger.setMockMethodCallHandler(channel, null);
+    });
+
+    Future<UpdateService> readyService() async {
+      final client = MockClient((req) async {
+        if (isApi(req)) {
+          return req.url.toString() == updateApiUrl
+              ? api(release(digest: 'sha256:$apkSha'))
+              : http.Response('', 404);
+        }
+        return http.Response.bytes(apkBytes, 200);
+      });
+      final svc = build(client, '1.0.0');
+      await svc.check();
+      expect(svc.readyPath, isNotNull);
+      return svc;
+    }
+
+    test('started returns null and passes cached APK path to native', () async {
+      final svc = await readyService();
+      MethodCall? seen;
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        seen = call;
+        return 'started';
+      });
+      expect(await svc.install(), isNull);
+      expect(seen!.method, 'installApk');
+      expect((seen!.arguments as Map)['path'], svc.readyPath);
+      svc.dispose();
+    });
+
+    test('manual fallback explains public Downloads copy without raw error',
+        () async {
+      final svc = await readyService();
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        return 'manual:MusicFlow-update.apk';
+      });
+      final msg = (await svc.install())!;
+      expect(msg, contains('MusicFlow-update.apk'));
+      expect(msg, contains('MusicFlow'));
+      expect(msg, isNot(contains('Too many')));
+      expect(msg, isNot(contains('UID')));
+      svc.dispose();
+    });
+
+    test('raw Too many active sessions message is translated to Chinese',
+        () async {
+      final svc = await readyService();
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        return 'error:Too many active sessions for UID 10117';
+      });
+      final msg = (await svc.install())!;
+      expect(msg, contains('会话已满'));
+      expect(msg, isNot(contains('10117')));
+      expect(msg, isNot(contains('Too many')));
+      svc.dispose();
+    });
+
+    test('permission result still points user to unknown sources setting',
+        () async {
+      final svc = await readyService();
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        return 'permission';
+      });
+      expect((await svc.install())!, contains('未知应用'));
+      svc.dispose();
+    });
   });
 }

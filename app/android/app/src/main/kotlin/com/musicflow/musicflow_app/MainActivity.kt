@@ -33,6 +33,7 @@ class MainActivity : AudioServiceActivity() {
     companion object {
         private const val PICK_BACKUP_REQUEST = 0x4D46
         private const val BACKUP_FOLDER = "MusicFlow"
+        private const val UPDATE_APK_NAME = "MusicFlow-update.apk"
         private const val MAX_BACKUP_BYTES = 16 * 1024 * 1024
     }
 
@@ -118,27 +119,121 @@ class MainActivity : AudioServiceActivity() {
             }
             return "permission"
         }
-        return try {
+
+        // Retry once after clearing leftover sessions when the per-UID limit
+        // was already reached by older builds that never launched the prompt.
+        var lastError: String? = null
+        for (attempt in 0 until 2) {
             val installer = packageManager.packageInstaller
-            val params = PackageInstaller.SessionParams(
-                PackageInstaller.SessionParams.MODE_FULL_INSTALL)
-            params.setSize(file.length())
-            val sessionId = installer.createSession(params)
-            installer.openSession(sessionId).use { session ->
-                session.openWrite("base.apk", 0, file.length()).use { out ->
-                    file.inputStream().use { it.copyTo(out) }
-                    session.fsync(out)
+            abandonOldSessions(installer)
+            var sessionId = -1
+            try {
+                val params = PackageInstaller.SessionParams(
+                    PackageInstaller.SessionParams.MODE_FULL_INSTALL)
+                params.setSize(file.length())
+                sessionId = installer.createSession(params)
+                val id = sessionId
+                installer.openSession(id).use { session ->
+                    session.openWrite("base.apk", 0, file.length()).use { out ->
+                        file.inputStream().use { it.copyTo(out) }
+                        session.fsync(out)
+                    }
+                    val intent = Intent(this, InstallResultReceiver::class.java)
+                    intent.setPackage(packageName)
+                    val flags = PendingIntent.FLAG_UPDATE_CURRENT or
+                        (if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S)
+                            PendingIntent.FLAG_MUTABLE else 0)
+                    val pending = PendingIntent.getBroadcast(this, id, intent, flags)
+                    session.commit(pending.intentSender)
                 }
-                val intent = Intent(this, InstallResultReceiver::class.java)
-                val flags = PendingIntent.FLAG_UPDATE_CURRENT or
-                    (if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S)
-                        PendingIntent.FLAG_MUTABLE else 0)
-                val pending = PendingIntent.getBroadcast(this, sessionId, intent, flags)
-                session.commit(pending.intentSender)
+                return "started"
+            } catch (e: Exception) {
+                if (sessionId >= 0) {
+                    try {
+                        installer.abandonSession(sessionId)
+                    } catch (_: Exception) {
+                    }
+                }
+                lastError = e.message ?: e.javaClass.simpleName
             }
-            "started"
-        } catch (e: Exception) {
-            "error:${e.message ?: e.javaClass.simpleName}"
+        }
+
+        // Still blocked (or installer session refused): hand the user a copy
+        // in the public Downloads folder so a file manager can install it
+        // under its own UID instead of ours.
+        if (copyApkToDownloads(file)) {
+            return "manual:$UPDATE_APK_NAME"
+        }
+        return "error:${lastError ?: "install failed"}"
+    }
+
+    /// Abandons every unfinished session owned by this app. Older builds
+    /// committed sessions without ever showing the confirmation UI, leaving
+    /// them active until the system's per-UID session cap was hit.
+    private fun abandonOldSessions(installer: PackageInstaller) {
+        val sessions = try {
+            installer.mySessions
+        } catch (_: Exception) {
+            null
+        } ?: return
+        for (info in sessions) {
+            try {
+                installer.abandonSession(info.sessionId)
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    /// Copies [file] to public Downloads/MusicFlow/[UPDATE_APK_NAME], replacing
+    /// any previous copy so repeated attempts never stack duplicates.
+    private fun copyApkToDownloads(file: File): Boolean {
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val values = ContentValues().apply {
+                    put(MediaStore.Downloads.DISPLAY_NAME, UPDATE_APK_NAME)
+                    put(MediaStore.Downloads.MIME_TYPE,
+                        "application/vnd.android.package-archive")
+                    put(MediaStore.Downloads.RELATIVE_PATH,
+                        "${Environment.DIRECTORY_DOWNLOADS}/$BACKUP_FOLDER")
+                    put(MediaStore.Downloads.IS_PENDING, 1)
+                }
+                val resolver = contentResolver
+                // Remove earlier copies so MediaStore does not rename ours.
+                val selection = "${MediaStore.Downloads.DISPLAY_NAME} = ? AND " +
+                    "${MediaStore.Downloads.RELATIVE_PATH} LIKE ?"
+                resolver.delete(
+                    MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                    selection,
+                    arrayOf(UPDATE_APK_NAME, "${Environment.DIRECTORY_DOWNLOADS}/$BACKUP_FOLDER%")
+                )
+                val uri = resolver.insert(
+                    MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: return false
+                try {
+                    val out = resolver.openOutputStream(uri) ?: return false
+                    out.use { dst ->
+                        file.inputStream().use { it.copyTo(dst) }
+                    }
+                    values.clear()
+                    values.put(MediaStore.Downloads.IS_PENDING, 0)
+                    resolver.update(uri, values, null, null)
+                } catch (e: Exception) {
+                    resolver.delete(uri, null, null)
+                    throw e
+                }
+                true
+            } else {
+                if (checkSelfPermission(android.Manifest.permission.WRITE_EXTERNAL_STORAGE)
+                    != PackageManager.PERMISSION_GRANTED) return false
+                @Suppress("DEPRECATION")
+                val dir = File(
+                    Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
+                    BACKUP_FOLDER)
+                if (!dir.exists() && !dir.mkdirs()) return false
+                file.copyTo(File(dir, UPDATE_APK_NAME), overwrite = true)
+                true
+            }
+        } catch (_: Exception) {
+            false
         }
     }
 
@@ -346,8 +441,30 @@ class MainActivity : AudioServiceActivity() {
     }
 }
 
-/// Receives the installer's status broadcast. The system UI already tells the
-/// user whether install succeeded, so there is nothing to act on here.
+/// Receives the installer's status broadcast.
+///
+/// PackageInstaller commits asynchronously: when confirmation is needed it
+/// delivers STATUS_PENDING_USER_ACTION with the system install intent in
+/// Intent.EXTRA_INTENT. Starting that intent is what actually brings up the
+/// install confirmation screen; leaving this receiver empty previously left
+/// every committed session sitting active until Android hit its per-UID cap.
 class InstallResultReceiver : BroadcastReceiver() {
-    override fun onReceive(context: Context?, intent: Intent?) {}
+    override fun onReceive(context: Context?, intent: Intent?) {
+        if (context == null || intent == null) return
+        val status = intent.getIntExtra(PackageInstaller.EXTRA_STATUS, -1)
+        if (status != PackageInstaller.STATUS_PENDING_USER_ACTION) return
+        val confirm: Intent? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            intent.getParcelableExtra(Intent.EXTRA_INTENT, Intent::class.java)
+        } else {
+            @Suppress("DEPRECATION")
+            intent.getParcelableExtra(Intent.EXTRA_INTENT)
+        }
+        if (confirm != null) {
+            try {
+                confirm.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                context.startActivity(confirm)
+            } catch (_: Exception) {
+            }
+        }
+    }
 }

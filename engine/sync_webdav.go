@@ -173,18 +173,18 @@ func davDoOnce(method, rawURL string, body []byte, headers map[string]string, au
 	if err != nil {
 		var ne net.Error
 		if errors.As(err, &ne) && ne.Timeout() {
-			return 0, nil, nil, &davError{code: "network", msg: "连接飞牛超时，请检查网络或飞牛 FN Connect 是否在线"}
+			return 0, nil, nil, &davError{code: "network", msg: "连接服务器超时，请检查网络或远程访问是否在线"}
 		}
 		msg := err.Error()
 		if strings.Contains(strings.ToLower(msg), "certificate") {
-			return 0, nil, nil, &davError{code: "network", msg: "飞牛 HTTPS 证书校验失败，请检查系统时间或证书配置"}
+			return 0, nil, nil, &davError{code: "network", msg: "服务器 HTTPS 证书校验失败，请检查系统时间或证书配置"}
 		}
-		return 0, nil, nil, &davError{code: "network", msg: "无法连接到飞牛服务器，请检查网络或确认飞牛远程访问已开启"}
+		return 0, nil, nil, &davError{code: "network", msg: "无法连接到同步服务器，请检查网络或确认远程访问已开启"}
 	}
 	defer resp.Body.Close()
 	data, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
 	if err != nil {
-		return resp.StatusCode, resp.Header, nil, &davError{code: "network", msg: "读取飞牛响应中断，请重试"}
+		return resp.StatusCode, resp.Header, nil, &davError{code: "network", msg: "读取服务器响应中断，请重试"}
 	}
 	return resp.StatusCode, resp.Header, data, nil
 }
@@ -195,7 +195,7 @@ func classifyDAVStatus(status int, body []byte, ctxHint string) error {
 	text := string(body)
 	trimmed := strings.TrimSpace(text)
 	if status == http.StatusUnauthorized {
-		return &davError{code: "auth", msg: "飞牛账户或密码错误，或该账户没有 WebDAV 访问权限"}
+		return &davError{code: "auth", msg: "账户或密码错误，或该账户没有 WebDAV 访问权限"}
 	}
 	fnConnectDenied := strings.Contains(text, "暂无权限访问该服务") ||
 		(strings.Contains(text, "FN Connect") && status == http.StatusForbidden)
@@ -203,21 +203,21 @@ func classifyDAVStatus(status int, body []byte, ctxHint string) error {
 	// WebDAV XML error: the gateway never reached a WebDAV handler.
 	plainRouter404 := status == http.StatusNotFound && !strings.Contains(trimmed, "<") && strings.Contains(trimmed, "page not found")
 	if fnConnectDenied || plainRouter404 {
-		return &davError{code: "gateway", msg: "飞牛尚未放行远程 WebDAV（返回 " + strconv.Itoa(status) + "）。请在飞牛「系统设置 → 远程访问 → FN Connect → 高级设置」勾选「允许通过 FN Connect 远程访问 WebDAV 服务」，并确认「文件共享协议 → WebDAV」已开启；刚改开关可等 1–2 分钟让飞牛重连后重试"}
+		return &davError{code: "gateway", msg: "远程 WebDAV 暂未放行（返回 " + strconv.Itoa(status) + "）。请在「系统设置 → 远程访问 → FN Connect → 高级设置」勾选「允许通过 FN Connect 远程访问 WebDAV 服务」，并确认「文件共享协议 → WebDAV」已开启；刚改开关可等 1–2 分钟让远程访问重连后重试"}
 	}
 	if status == http.StatusForbidden {
-		return &davError{code: "permission", msg: "当前飞牛账户没有同步文件夹的读写权限，请检查文件夹权限与 WebDAV 可见文件夹范围"}
+		return &davError{code: "permission", msg: "当前账户没有同步文件夹的读写权限，请检查文件夹权限与 WebDAV 可见文件夹范围"}
 	}
 	if status == http.StatusNotFound {
-		return &davError{code: "notfound", msg: "找不到飞牛上的同步目录或文件（404），请检查地址与目录名称"}
+		return &davError{code: "notfound", msg: "找不到同步目录或文件（404），请检查同步目录名称"}
 	}
 	if status == http.StatusConflict {
 		return &davError{code: "conflict", msg: "同步目录的父目录不存在（409），请检查远端目录设置"}
 	}
 	if status == http.StatusMethodNotAllowed {
-		return &davError{code: "method_not_allowed", msg: "飞牛 WebDAV 不允许在该位置写入或新建文件夹（405）：飞牛的 WebDAV 根目录不能直接写入，请在飞牛「系统设置 → 文件共享协议 → WebDAV」的可见文件夹范围（共享文件夹）中勾选至少一个共享文件夹，并确认当前账户对该文件夹有读写权限"}
+		return &davError{code: "method_not_allowed", msg: "服务器不允许在该位置写入或新建文件夹（405）：根目录不能直接写入，请在「系统设置 → 文件共享协议 → WebDAV」的可见文件夹范围（共享文件夹）中勾选至少一个共享文件夹，并确认当前账户对该文件夹有读写权限"}
 	}
-	return &davError{code: "http", msg: "飞牛 WebDAV 请求失败（HTTP " + strconv.Itoa(status) + "）"}
+	return &davError{code: "http", msg: "同步服务器请求失败（HTTP " + strconv.Itoa(status) + "）"}
 }
 
 // ---- Digest auth ----
@@ -379,7 +379,7 @@ func propfindDepth0(folderURL, user, pass string) (*davProp, error) {
 	p := parsePropfindResponse(body)
 	// Some servers answer 207 with a single 404 propstat instead of HTTP 404.
 	if !p.Found {
-		return nil, &davError{code: "notfound", msg: "找不到飞牛上的同步目录或文件（404），请检查地址与目录名称"}
+		return nil, &davError{code: "notfound", msg: "找不到同步目录或文件（404），请检查同步目录名称"}
 	}
 	return p, nil
 }
@@ -474,7 +474,7 @@ func listChildCollections(baseURL, user, pass string) ([]string, error) {
 		} `xml:"response"`
 	}
 	if err := xml.Unmarshal(respBody, &root); err != nil {
-		return nil, &davError{code: "http", msg: "解析飞牛目录列表失败"}
+		return nil, &davError{code: "http", msg: "解析同步目录列表失败"}
 	}
 
 	bu, err := url.Parse(baseURL)
@@ -530,7 +530,7 @@ func ensureSyncFolderDepth(folderURL, user, pass string, depth int) error {
 	if err == nil {
 		if p != nil && !p.IsDir && p.ETag != "" {
 			// A file exists at that path; treat as unusable folder.
-			return &davError{code: "notdir", msg: "飞牛上的同名路径是文件而不是文件夹，请更换同步目录名称"}
+			return &davError{code: "notdir", msg: "同名路径是文件而不是文件夹，请更换同步目录名称"}
 		}
 		return nil
 	}

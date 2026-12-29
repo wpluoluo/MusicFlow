@@ -607,6 +607,9 @@ func TestSyncVirtualRoot405AndWriteProbe(t *testing.T) {
 		if !strings.Contains(msg, "可见文件夹范围") || !strings.Contains(msg, "读写权限") {
 			t.Fatalf("expected actionable WebDAV share scope message, got %q", msg)
 		}
+		if strings.Contains(msg, "飞牛") || strings.Contains(msg, ts.URL) {
+			t.Fatalf("login error must not expose brand name or server address: %q", msg)
+		}
 		if _, err := os.Stat(syncConfigPath()); err == nil {
 			if b, _ := os.ReadFile(syncConfigPath()); strings.Contains(string(b), "pw-ok") {
 				t.Fatal("failed login persisted password")

@@ -199,7 +199,7 @@ func resolveSyncTargetFolder(baseURL, folder, user, pass string, writeProbe bool
 		return "", "", err
 	}
 	if len(children) == 0 {
-		return "", "", &davError{code: de.code, msg: "当前账户在飞牛 WebDAV 根目录下看不到任何可访问的共享文件夹，且飞牛禁止直接在 WebDAV 根目录写入。请用管理员账号登录飞牛，在「系统设置 → 文件共享协议 → WebDAV」的可见文件夹范围（共享文件夹）中勾选至少一个共享文件夹，并确认「" + user + "」对该共享文件夹有读写权限后重试"}
+		return "", "", &davError{code: de.code, msg: "当前账户看不到任何可访问的共享文件夹，且服务器根目录不允许直接写入。请联系管理员在「系统设置 → 文件共享协议 → WebDAV」的可见文件夹范围（共享文件夹）中勾选至少一个共享文件夹，并确认「" + user + "」对该共享文件夹有读写权限后重试"}
 	}
 
 	// Prefer a personal folder matching the username, then the rest in order.
@@ -265,7 +265,7 @@ func cleanSyncBaseURL(raw string) (string, error) {
 func LoginSync(username, password, rawURL, folder string) map[string]any {
 	username = strings.TrimSpace(username)
 	if username == "" || strings.TrimSpace(password) == "" {
-		return syncErrorResult("请输入飞牛账户和密码")
+		return syncErrorResult("请输入账户和密码")
 	}
 	cur := loadSyncConfig()
 	if strings.TrimSpace(rawURL) == "" {
@@ -409,7 +409,7 @@ func LogoutSync() map[string]any {
 		return syncErrorResult("退出登录失败：" + err.Error())
 	}
 	out := syncPublicMap(loadSyncConfig())
-	out["message"] = "已退出飞牛同步"
+	out["message"] = "已退出云同步"
 	return out
 }
 
@@ -500,7 +500,7 @@ func RunSyncNow() map[string]any {
 
 	cfg := loadSyncConfig()
 	if !syncLoggedIn(cfg) {
-		return syncErrorResult("尚未登录飞牛同步")
+		return syncErrorResult("尚未登录云同步")
 	}
 	resolvedFolder, folderURL, err := resolveSyncTargetFolder(cfg.URL, cfg.Folder, cfg.Username, cfg.Password, false)
 	if err != nil {

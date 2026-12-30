@@ -766,3 +766,131 @@ func TestSyncSerialRequests(t *testing.T) {
 		t.Fatalf("expected strictly serial WebDAV requests, max concurrent = %d", got)
 	}
 }
+
+func TestLocalLibraryTrackIdentityMatchesSyncGrouping(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("MUSICFLOW_LIBRARY", filepath.Join(tmp, "library.json"))
+
+	// Saved before Owner existed: Source is alphabetical so kuwo comes first,
+	// even though the id belongs to migu.
+	legacy := Song{ID: "600929|E|SQ", Name: "信仰", Artist: "张信哲", Source: "kuwo,migu", Duration: 252}
+	fresh := Song{ID: "600929|E|SQ", Name: "信仰", Artist: "张信哲", Source: "migu,kuwo", Owner: "migu", Duration: 252}
+	if legacy.key() == fresh.key() {
+		t.Fatal("test fixture should have different legacy platform keys")
+	}
+
+	p := CreatePlaylist("我的歌单")
+	AddToPlaylist(p.ID, legacy)
+	AddToPlaylist(p.ID, fresh)
+	lib := loadLibrary()
+	if len(lib.Playlists[0].Tracks) != 1 {
+		t.Fatalf("same song from two source keys duplicated locally: got %d tracks", len(lib.Playlists[0].Tracks))
+	}
+
+	if !ToggleLike(legacy) {
+		t.Fatal("first like should return true")
+	}
+	if !IsLiked(fresh) {
+		t.Fatal("liked song must report liked from a differently sourced row")
+	}
+	if ToggleLike(fresh) {
+		t.Fatal("toggling from another source should unlike, not add a second like")
+	}
+	if IsLiked(legacy) || len(loadLibrary().Liked) != 0 {
+		t.Fatal("unlike left liked rows behind")
+	}
+
+	// Editions with different normalized titles must stay separate, while
+	// multi-artist separators normalize to the same first artist.
+	dj := Song{ID: "d1", Name: "不谓侠 (DJ版)", Artist: "小阿七、DJ Wave", Source: "kugou", Duration: 382}
+	orig := Song{ID: "o1", Name: "不谓侠", Artist: "小阿七", Source: "qq", Owner: "qq", Duration: 230}
+	AddToPlaylist(p.ID, dj)
+	AddToPlaylist(p.ID, orig)
+	lib = loadLibrary()
+	if len(lib.Playlists[0].Tracks) != 3 {
+		t.Fatalf("distinct editions were wrongly merged: got %d", len(lib.Playlists[0].Tracks))
+	}
+	origAlt := Song{ID: "o2", Name: "不谓侠", Artist: "小阿七 / 其他", Source: "kuwo", Owner: "kuwo", Duration: 230}
+	AddToPlaylist(p.ID, origAlt)
+	if got := len(loadLibrary().Playlists[0].Tracks); got != 3 {
+		t.Fatalf("first-artist separator variants duplicated: got %d tracks, want 3", got)
+	}
+}
+
+func TestRelikeAndReAddClearTombstonesForNextSync(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("MUSICFLOW_LIBRARY", filepath.Join(tmp, "library.json"))
+	t.Setenv("MUSICFLOW_BACKUP_DIR", filepath.Join(tmp, "backups"))
+
+	p := CreatePlaylist("歌单")
+	sA := testSong("netease", "10", "歌", "手", 200)
+	sB := testSong("migu", "m10", "歌", "手", 201)
+	AddToPlaylist(p.ID, sA)
+	ToggleLike(sA)
+
+	// Remove via another platform's representation of the same song.
+	if !RemoveFromPlaylist(p.ID, sB) {
+		t.Fatal("cross-source RemoveFromPlaylist failed to match")
+	}
+	if ToggleLike(sB) {
+		t.Fatal("cross-source ToggleLike should have unliked")
+	}
+	if len(loadLibrary().Playlists[0].Tracks) != 0 || len(loadLibrary().Liked) != 0 {
+		t.Fatal("entries still present after cross-source removal")
+	}
+
+	// Explicitly add back / re-like: local tombstones for the group must clear,
+	// otherwise the next sync's merge would delete the fresh like/add again.
+	AddToPlaylist(p.ID, sB)
+	if !ToggleLike(sB) {
+		t.Fatal("re-like failed")
+	}
+	lib := loadLibrary()
+	if lib.SyncRemoved != nil {
+		if len(lib.SyncRemoved.Tracks) != 0 || len(lib.SyncRemoved.Liked) != 0 {
+			t.Fatalf("re-adding left tombstones behind: %+v", lib.SyncRemoved)
+		}
+	}
+	mp, ml, _, err := applyMergedToLocal(SyncFile{Version: syncFileVersion})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(mp) != 1 || len(mp[0].Tracks) != 1 {
+		t.Fatalf("re-added track was deleted by merge: %+v", mp)
+	}
+	if len(ml) != 1 {
+		t.Fatalf("re-liked song was deleted by merge: %+v", ml)
+	}
+}
+
+func TestImportLibraryClearsBlockingTombstones(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("MUSICFLOW_LIBRARY", filepath.Join(tmp, "library.json"))
+
+	p := CreatePlaylist("导入恢复")
+	s := testSong("netease", "88", "老歌", "歌手", 210)
+	AddToPlaylist(p.ID, s)
+	ToggleLike(s)
+	RemoveFromPlaylist(p.ID, s)
+	ToggleLike(s)
+
+	// Simulate an older backup whose AddedAt predates the removal tombstones.
+	raw, _ := json.Marshal(Library{
+		Playlists: []UserPlaylist{{
+			ID: "old-id", Name: "导入恢复", CreatedAt: 1, UpdatedAt: 1,
+			Tracks: []PlaylistTrack{{Song: s, AddedAt: 10}},
+		}},
+		Liked: []PlaylistTrack{{Song: s, AddedAt: 10}},
+	})
+	res := ImportLibrary(raw)
+	if !res.OK || res.Liked != 1 {
+		t.Fatalf("import failed to restore liked/track: %+v", res)
+	}
+	mp, ml, _, err := applyMergedToLocal(SyncFile{Version: syncFileVersion})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(mp) != 1 || len(mp[0].Tracks) != 1 || len(ml) != 1 {
+		t.Fatalf("stale tombstones wiped out imported items on sync: playlists=%+v liked=%d", mp, len(ml))
+	}
+}

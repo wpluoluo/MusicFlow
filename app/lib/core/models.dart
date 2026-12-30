@@ -91,6 +91,40 @@ class Song {
         : (sources.isEmpty ? source : sources.first);
     return '$primary|$id|$name';
   }
+
+  /// Cross-source identity matching the engine's trackGroupKey: normalized
+  /// title plus first credited artist. Unlike [key], it does not depend on
+  /// which platform happened to supply the id (legacy saved rows often have an
+  /// empty [owner] and an alphabetical [source] list that names the wrong
+  /// platform first).
+  String get groupKey {
+    if (name.trim().isEmpty) return key;
+    final n = _normalizeTrackKey(name);
+    if (n.isEmpty) return key;
+    return '$n|${_firstArtistKey(artist)}';
+  }
+
+  /// Whether two rows are the same library item (same rule the engine and cloud
+  /// sync use for adding, unliking and merging).
+  bool sameTrack(Song other) => groupKey == other.groupKey;
+}
+
+String _normalizeTrackKey(String s) {
+  var v = s.trim().toLowerCase();
+  for (final ch in const [' ', '　', '(', ')', '（', '）', '-', '_']) {
+    v = v.replaceAll(ch, '');
+  }
+  return v;
+}
+
+String _firstArtistKey(String s) {
+  var t = s.trim();
+  if (t.isEmpty) return '';
+  for (final sep in const ['、', ' / ', '/', '&', 'feat.', 'ft.']) {
+    final i = t.indexOf(sep);
+    if (i > 0) t = t.substring(0, i);
+  }
+  return _normalizeTrackKey(t);
 }
 
 class SearchResult {

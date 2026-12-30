@@ -86,6 +86,7 @@ class PaneEntry {
     this.cover = '',
     this.localPlaylistId,
     this.localTracks,
+    this.localKind,
     this.playlists,
     this.query,
   });
@@ -97,6 +98,7 @@ class PaneEntry {
   final String cover;
   final String? localPlaylistId;
   final List<dynamic>? localTracks;
+  final String? localKind;
   final List<dynamic>? playlists;
 
   /// Search term for a search pane, supplied by the shell's top bar.

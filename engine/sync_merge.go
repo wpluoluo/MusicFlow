@@ -60,6 +60,24 @@ func trackGroupKey(s Song) string {
 	return normalizeKey(s.Name) + "|" + firstArtist(s.Artist)
 }
 
+// trackIdentityKey is the grouping key shared by local library edits and sync
+// merges. Using owner|id locally but name|artist during sync let one song be
+// added twice locally and then silently merged away by sync (or vice versa).
+func trackIdentityKey(s Song) string {
+	if strings.TrimSpace(s.Name) != "" {
+		if k := trackGroupKey(s); k != "|" {
+			return k
+		}
+	}
+	return s.key()
+}
+
+// sameLibraryTrack reports whether two song entries describe the same library
+// item, using the exact grouping key cloud sync merges by.
+func sameLibraryTrack(a, b Song) bool {
+	return trackIdentityKey(a) == trackIdentityKey(b)
+}
+
 func ensureSyncTombstones(lib *Library) {
 	if lib.SyncRemoved == nil {
 		lib.SyncRemoved = &SyncTombstones{}

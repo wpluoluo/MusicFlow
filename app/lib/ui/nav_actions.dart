@@ -47,6 +47,7 @@ void openLocalList(
   String cover = '',
   String? playlistId,
   List<Song>? tracks,
+  String? localKind,
 }) {
   if (isDesktopLayout(context)) {
     context.read<DesktopNav>().open(PaneEntry(
@@ -55,6 +56,7 @@ void openLocalList(
           cover: cover,
           localPlaylistId: playlistId,
           localTracks: tracks,
+          localKind: localKind,
         ));
     return;
   }
@@ -64,6 +66,7 @@ void openLocalList(
       cover: cover,
       localPlaylistId: playlistId,
       localTracks: tracks,
+      localKind: localKind,
     ),
   ));
 }

@@ -213,9 +213,9 @@ class _LibraryScreenState extends State<LibraryScreen> {
     final store = context.read<LibraryStore>();
     final entries = [
       _Entry(Icons.favorite_rounded, const Color(0xFFE5484D), '我喜欢的', '${store.liked.length}',
-          () => _openLocalList('我喜欢的音乐', store.liked)),
+          () => _openLocalList('我喜欢的音乐', 'liked', store.liked)),
       _Entry(Icons.history_rounded, const Color(0xFF3B82F6), '最近播放', '${store.recent.length}',
-          () => _openLocalList('最近播放', store.recent)),
+          () => _openLocalList('最近播放', 'recent', store.recent)),
       _Entry(Icons.folder_rounded, const Color(0xFF10B981), '本地下载', '',
           () => openLocalMusic(context)),
       _Entry(Icons.auto_awesome_rounded, const Color(0xFF8B5CF6), '漫游', '按口味播放',
@@ -302,11 +302,11 @@ class _LibraryScreenState extends State<LibraryScreen> {
     }
   }
 
-  void _openLocalList(String title, List<Song> songs) {
+  void _openLocalList(String title, String localKind, List<Song> songs) {
     openLocalList(context,
         name: title,
         cover: songs.isNotEmpty ? songs.first.cover : '',
-        tracks: songs);
+        localKind: localKind);
   }
 
   Widget _likedSection(LibraryStore store, PlayerController player) {

@@ -15,6 +15,7 @@ import 'core/settings_store.dart';
 import 'core/theme_store.dart';
 import 'core/update_service.dart';
 import 'ui/screens/root_shell.dart';
+import 'ui/widgets/cloud_sync_bootstrap.dart';
 import 'ui/widgets/player_shortcuts.dart';
 
 Future<void> main() async {
@@ -78,7 +79,8 @@ class _MusicFlowAppState extends State<MusicFlowApp> {
         Provider<EngineClient>.value(value: widget.engine),
         ChangeNotifierProvider(create: (_) => ThemeStore()),
         ChangeNotifierProvider(create: (_) => SettingsStore()),
-        ChangeNotifierProvider(create: (_) => LibraryStore(widget.engine)),
+        ChangeNotifierProvider(
+            create: (_) => LibraryStore(widget.engine)..startAutoRefresh()),
         ChangeNotifierProvider(create: (_) => DesktopNav()),
         ChangeNotifierProvider<PlayerController>.value(value: _player),
         ChangeNotifierProvider(create: (_) => UpdateService()..start()),
@@ -107,7 +109,7 @@ class _MusicFlowAppState extends State<MusicFlowApp> {
           theme: themes.theme,
           builder: (context, child) =>
               PlayerShortcuts(child: child ?? const SizedBox()),
-          home: const RootShell(),
+          home: const CloudSyncBootstrap(child: RootShell()),
         );
         },
       ),

@@ -274,7 +274,7 @@ func AddToPlaylist(id string, song Song) bool {
 			continue
 		}
 		for _, t := range lib.Playlists[i].Tracks {
-			if t.Song.key() == song.key() {
+			if sameLibraryTrack(t.Song, song) {
 				return true // already present
 			}
 		}
@@ -284,7 +284,7 @@ func AddToPlaylist(id string, song Song) bool {
 		})
 		lib.Playlists[i].UpdatedAt = now
 		if lib.SyncRemoved != nil {
-			lib.SyncRemoved.Tracks = removeTrackTombstones(lib.SyncRemoved.Tracks, id, trackGroupKey(song))
+			lib.SyncRemoved.Tracks = removeTrackTombstonesForSong(lib.SyncRemoved.Tracks, id, song)
 		}
 		// Deliberately no cover inheritance: a user playlist has no artwork of
 		// its own, and copying the first song's cover made it look like that
@@ -309,7 +309,7 @@ func RemoveFromPlaylist(id string, song Song) bool {
 		removed := false
 		var removedTracks []PlaylistTrack
 		for _, t := range lib.Playlists[i].Tracks {
-			if t.Song.key() == song.key() {
+			if sameLibraryTrack(t.Song, song) {
 				removed = true
 				removedTracks = append(removedTracks, t)
 				continue
@@ -340,30 +340,73 @@ func ToggleLike(song Song) bool {
 	libMu.Lock()
 	defer libMu.Unlock()
 	lib := loadLibraryLocked()
-	for i, t := range lib.Liked {
-		if t.Song.key() == song.key() {
-			lib.Liked = append(lib.Liked[:i], lib.Liked[i+1:]...)
-			ensureSyncTombstones(&lib)
-			lib.SyncRemoved.Liked = upsertTombstone(lib.SyncRemoved.Liked, SyncTombstoneEntry{
-				Ref: t.Song.key(), Group: trackGroupKey(song), Dur: t.Song.Duration, At: time.Now().UnixMilli(),
-			})
-			_ = saveLibraryLocked(lib)
-			return false
+	found := false
+	kept := make([]PlaylistTrack, 0, len(lib.Liked))
+	for _, t := range lib.Liked {
+		if sameLibraryTrack(t.Song, song) {
+			found = true
+			continue
 		}
+		kept = append(kept, t)
+	}
+	if found {
+		// Drop every cross-source duplicate of this group so one tap never
+		// leaves a second copy liked under a different platform key.
+		lib.Liked = kept
+		ensureSyncTombstones(&lib)
+		now := time.Now().UnixMilli()
+		lib.SyncRemoved.Liked = removeLikedTombstonesForSong(lib.SyncRemoved.Liked, song)
+		lib.SyncRemoved.Liked = upsertTombstone(lib.SyncRemoved.Liked, SyncTombstoneEntry{
+			Ref: song.key(), Group: trackGroupKey(song), Dur: song.Duration, At: now,
+		})
+		_ = saveLibraryLocked(lib)
+		return false
 	}
 	now := time.Now().UnixMilli()
 	if lib.SyncRemoved != nil {
-		lib.SyncRemoved.Liked = removeGroupTombstones(lib.SyncRemoved.Liked, trackGroupKey(song))
+		lib.SyncRemoved.Liked = removeLikedTombstonesForSong(lib.SyncRemoved.Liked, song)
 	}
 	lib.Liked = append([]PlaylistTrack{{Song: song, AddedAt: now}}, lib.Liked...)
 	_ = saveLibraryLocked(lib)
 	return true
 }
 
+func removeLikedTombstonesForSong(list []SyncTombstoneEntry, song Song) []SyncTombstoneEntry {
+	group := trackGroupKey(song)
+	ref := song.key()
+	out := make([]SyncTombstoneEntry, 0, len(list))
+	for _, e := range list {
+		if (group != "|" && e.Group == group) || e.Ref == ref {
+			continue
+		}
+		out = append(out, e)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func removeTrackTombstonesForSong(list []SyncTombstoneEntry, plID string, song Song) []SyncTombstoneEntry {
+	group := trackGroupKey(song)
+	ref := song.key()
+	out := make([]SyncTombstoneEntry, 0, len(list))
+	for _, e := range list {
+		if e.PlID == plID && ((group != "|" && e.Group == group) || (e.Group == "" && e.Ref == ref)) {
+			continue
+		}
+		out = append(out, e)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
 func IsLiked(song Song) bool {
 	lib := loadLibrary()
 	for _, t := range lib.Liked {
-		if t.Song.key() == song.key() {
+		if sameLibraryTrack(t.Song, song) {
 			return true
 		}
 	}
@@ -379,7 +422,7 @@ func RecordPlay(song Song) {
 	lib := loadLibraryLocked()
 	out := []PlaylistTrack{{Song: song, AddedAt: time.Now().UnixMilli()}}
 	for _, t := range lib.Recent {
-		if t.Song.key() == song.key() {
+		if sameLibraryTrack(t.Song, song) {
 			continue
 		}
 		out = append(out, t)

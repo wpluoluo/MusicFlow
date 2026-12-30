@@ -112,51 +112,83 @@ func ImportLibrary(raw []byte) ImportResult {
 				break
 			}
 		}
+		now := time.Now().UnixMilli()
 		if idx < 0 {
-			src.ID = fmt.Sprintf("pl-import-%d-%d", time.Now().UnixMilli(), len(lib.Playlists))
+			src.ID = fmt.Sprintf("pl-import-%d-%d", now, len(lib.Playlists))
+			if src.CreatedAt == 0 {
+				src.CreatedAt = now
+			}
+			if src.UpdatedAt == 0 {
+				src.UpdatedAt = now
+			}
+			seen := map[string]bool{}
+			tracks := make([]PlaylistTrack, 0, len(src.Tracks))
+			for _, t := range src.Tracks {
+				k := trackIdentityKey(t.Song)
+				if seen[k] {
+					continue
+				}
+				seen[k] = true
+				tracks = append(tracks, t)
+			}
+			src.Tracks = tracks
 			lib.Playlists = append(lib.Playlists, src)
 			res.Playlists++
 			continue
 		}
-		// Existing playlist: add only the tracks it does not have.
+		// Existing playlist: add only the tracks it does not have, using the
+		// same cross-source identity as AddToPlaylist and cloud sync.
 		have := map[string]bool{}
 		for _, t := range lib.Playlists[idx].Tracks {
-			have[t.Song.key()] = true
+			have[trackIdentityKey(t.Song)] = true
 		}
+		addedAny := false
 		for _, t := range src.Tracks {
-			if have[t.Song.key()] {
+			k := trackIdentityKey(t.Song)
+			if have[k] {
 				continue
 			}
-			have[t.Song.key()] = true
+			have[k] = true
 			lib.Playlists[idx].Tracks = append(lib.Playlists[idx].Tracks, t)
+			if lib.SyncRemoved != nil {
+				lib.SyncRemoved.Tracks = removeTrackTombstonesForSong(lib.SyncRemoved.Tracks, lib.Playlists[idx].ID, t.Song)
+			}
 			res.Playlists++
+			addedAny = true
+		}
+		if addedAny {
+			lib.Playlists[idx].UpdatedAt = now
 		}
 	}
 
 	// Liked.
 	haveLiked := map[string]bool{}
 	for _, t := range lib.Liked {
-		haveLiked[t.Song.key()] = true
+		haveLiked[trackIdentityKey(t.Song)] = true
 	}
 	for _, t := range incoming.Liked {
-		if haveLiked[t.Song.key()] {
+		k := trackIdentityKey(t.Song)
+		if haveLiked[k] {
 			continue
 		}
-		haveLiked[t.Song.key()] = true
+		haveLiked[k] = true
 		lib.Liked = append(lib.Liked, t)
+		if lib.SyncRemoved != nil {
+			lib.SyncRemoved.Liked = removeLikedTombstonesForSong(lib.SyncRemoved.Liked, t.Song)
+		}
 		res.Liked++
 	}
 
 	// Recent, newest first and capped like the normal history.
 	haveRecent := map[string]bool{}
 	for _, t := range lib.Recent {
-		haveRecent[t.Song.key()] = true
+		haveRecent[trackIdentityKey(t.Song)] = true
 	}
 	for _, t := range incoming.Recent {
-		if haveRecent[t.Song.key()] {
+		if haveRecent[trackIdentityKey(t.Song)] {
 			continue
 		}
-		haveRecent[t.Song.key()] = true
+		haveRecent[trackIdentityKey(t.Song)] = true
 		lib.Recent = append(lib.Recent, t)
 		res.Recent++
 		if len(lib.Recent) >= 100 {

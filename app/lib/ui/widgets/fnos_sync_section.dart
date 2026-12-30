@@ -4,6 +4,34 @@ import 'package:provider/provider.dart';
 import '../../core/engine_client.dart';
 import '../../core/library_store.dart';
 
+/// Per-app-launch guards shared by the startup sync/login coordinator and the
+/// Settings card so opening Settings never stacks a second login dialog or a
+/// duplicate startup sync on top of the launch one.
+class CloudSyncSession {
+  CloudSyncSession._();
+
+  static bool loginPromptedThisLaunch = false;
+  static bool startupSyncAttempted = false;
+
+  @visibleForTesting
+  static void resetForTest() {
+    loginPromptedThisLaunch = false;
+    startupSyncAttempted = false;
+  }
+}
+
+/// Opens the cloud sync login dialog (account and password only) and marks this
+/// launch as having shown the automatic login prompt.
+Future<bool?> showCloudSyncLoginDialog(BuildContext context,
+    {bool barrierDismissible = true}) {
+  CloudSyncSession.loginPromptedThisLaunch = true;
+  return showDialog<bool>(
+    context: context,
+    barrierDismissible: barrierDismissible,
+    builder: (_) => const _FnosLoginDialog(),
+  );
+}
+
 /// Playlist & liked-song sync via the user's own fnOS NAS WebDAV.
 ///
 /// Credentials persist in the engine's local `sync-config.json` (0600) and can
@@ -44,18 +72,24 @@ class _FnosSyncSectionState extends State<FnosSyncSection> {
         _loadFailed = false;
       });
       if (cfg['loggedIn'] != true) {
-        // First time opening settings without a saved account: prompt once.
-        if (!_autoPrompted) {
+        // First time opening settings without a saved account: prompt once,
+        // unless the app-launch prompt already ran this session.
+        if (!_autoPrompted && !CloudSyncSession.loginPromptedThisLaunch) {
           _autoPrompted = true;
           WidgetsBinding.instance.addPostFrameCallback((_) {
-            if (mounted && !_loggedIn) _openLoginDialog();
+            if (mounted && !_loggedIn && !_loginDialogOpen) {
+              _openLoginDialog();
+            }
           });
         }
       } else if (cfg['autoSync'] != false && !_autoRanOnce) {
         _autoRanOnce = true;
-        Future.microtask(() {
-          if (mounted) _runSync(silent: true);
-        });
+        if (!CloudSyncSession.startupSyncAttempted) {
+          CloudSyncSession.startupSyncAttempted = true;
+          Future.microtask(() {
+            if (mounted) _runSync(silent: true);
+          });
+        }
       }
     } catch (_) {
       if (!mounted) return;
@@ -86,11 +120,7 @@ class _FnosSyncSectionState extends State<FnosSyncSection> {
   Future<void> _openLoginDialog() async {
     if (!mounted || _loginDialogOpen) return;
     _loginDialogOpen = true;
-    final ok = await showDialog<bool>(
-      context: context,
-      barrierDismissible: true,
-      builder: (_) => const _FnosLoginDialog(),
-    );
+    final ok = await showCloudSyncLoginDialog(context);
     _loginDialogOpen = false;
     if (ok == true && mounted) {
       await _reloadQuietly();
@@ -182,7 +212,7 @@ class _FnosSyncSectionState extends State<FnosSyncSection> {
       builder: (ctx) => AlertDialog(
         title: const Text('退出云同步？', style: TextStyle(fontSize: 16)),
         content: const Text(
-          '将清除本机保存的账户和密码；本机歌单与已同步到云端的文件都不会被删除。\n下次进入系统设置时会再次提示登录。',
+          '将清除本机保存的账户和密码；本机歌单与已同步到云端的文件都不会被删除。\n下次打开应用或进入系统设置时会再次提示登录。',
           style: TextStyle(fontSize: 13, height: 1.5),
         ),
         actions: [
@@ -271,8 +301,14 @@ class _FnosSyncSectionState extends State<FnosSyncSection> {
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           ListTile(
-            leading: Icon(Icons.cloud_done_rounded,
-                size: 22, color: scheme.primary),
+            leading: Icon(
+                lastError.isNotEmpty
+                    ? Icons.cloud_off_rounded
+                    : Icons.cloud_done_rounded,
+                size: 22,
+                color: lastError.isNotEmpty
+                    ? Colors.redAccent
+                    : scheme.primary),
             title: Text('云同步 · ${_cfg!['username']}',
                 style: const TextStyle(fontSize: 14.5),
                 overflow: TextOverflow.ellipsis),

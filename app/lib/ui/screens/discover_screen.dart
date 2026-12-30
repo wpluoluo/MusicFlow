@@ -322,7 +322,7 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
         onTap: () => openLocalList(context,
             name: '我喜欢的音乐',
             cover: store.liked.isNotEmpty ? store.liked.first.cover : '',
-            tracks: store.liked),
+            localKind: 'liked'),
       ),
       _BigCard(
         title: '最近播放',
@@ -333,7 +333,7 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
         onTap: () => openLocalList(context,
             name: '最近播放',
             cover: store.recent.isNotEmpty ? store.recent.first.cover : '',
-            tracks: store.recent),
+            localKind: 'recent'),
       ),
       _BigCard(
         title: '本地下载',

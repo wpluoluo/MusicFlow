@@ -10,6 +10,7 @@ import 'package:musicflow_app/core/settings_store.dart';
 import 'package:musicflow_app/core/theme_store.dart';
 import 'package:musicflow_app/ui/screens/settings_screen.dart';
 import 'package:musicflow_app/ui/themes.dart';
+import 'package:musicflow_app/ui/widgets/cloud_sync_bootstrap.dart';
 import 'package:musicflow_app/ui/widgets/fnos_sync_section.dart';
 
 class _SyncFakeEngine extends EngineClient {
@@ -159,6 +160,7 @@ void main() {
   setUp(() {
     TestWidgetsFlutterBinding.ensureInitialized();
     SharedPreferences.setMockInitialValues({});
+    CloudSyncSession.resetForTest();
   });
 
   testWidgets('首次进入设置自动弹出登录框，登录窗只有账户和密码两个输入框',
@@ -319,5 +321,84 @@ void main() {
     await _pumpSteps(tester, 20);
     expect(find.byType(FnosSyncSection), findsOneWidget);
     expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('App 首次启动未登录即弹登录框（无需进设置），登录后立即同步且进设置不重复弹',
+      (tester) async {
+    final engine = _SyncFakeEngine(loggedIn: false);
+    await tester.pumpWidget(_wrap(
+      engine,
+      const CloudSyncBootstrap(
+        initialDelay: Duration.zero,
+        child: Scaffold(body: Text('首页内容')),
+      ),
+    ));
+    await _pumpSteps(tester, 20);
+
+    expect(find.text('首页内容'), findsOneWidget);
+    expect(find.text('云同步登录'), findsOneWidget);
+    expect(find.byType(TextField), findsNWidgets(2));
+    expect(find.textContaining('飞牛'), findsNothing);
+    expect(find.textContaining('fnos'), findsNothing);
+    expect(find.textContaining('dav.'), findsNothing);
+    expect(find.textContaining('服务器'), findsNothing);
+    expect(find.textContaining('地址'), findsNothing);
+    expect(find.textContaining('WebDAV'), findsNothing);
+    expect(CloudSyncSession.loginPromptedThisLaunch, isTrue);
+
+    await tester.enterText(
+        find.byKey(const Key('sync_login_username')), 'yinyue');
+    await tester.enterText(
+        find.byKey(const Key('sync_login_password')), 'good-pass');
+    await tester.tap(find.byKey(const Key('sync_login_submit')));
+    await _pumpSteps(tester, 25);
+
+    expect(find.text('云同步登录'), findsNothing);
+    expect(engine.loginCalls, 1);
+    expect(engine.runSyncCalls, 1, reason: 'login at launch must sync immediately');
+    expect(engine.libraryCalls, greaterThan(0));
+
+    // Opening Settings later in the same launch must not stack another login
+    // dialog or run a second startup sync.
+    await tester.pumpWidget(_wrap(engine, const SettingsScreen()));
+    await _pumpSteps(tester, 20);
+    expect(find.text('云同步登录'), findsNothing);
+    expect(engine.runSyncCalls, 1);
+  });
+
+  testWidgets('App 启动取消登录后本次不再反复弹，也不触发同步', (tester) async {
+    final cancelled = _SyncFakeEngine(loggedIn: false);
+    await tester.pumpWidget(_wrap(
+      cancelled,
+      const CloudSyncBootstrap(
+        initialDelay: Duration.zero,
+        child: Scaffold(body: Text('首页内容')),
+      ),
+    ));
+    await _pumpSteps(tester, 20);
+    expect(find.text('云同步登录'), findsOneWidget);
+    await tester.tap(find.byKey(const Key('sync_login_cancel')));
+    await _pumpSteps(tester, 20);
+    expect(find.text('云同步登录'), findsNothing);
+    expect(cancelled.runSyncCalls, 0);
+    await _pumpSteps(tester, 20);
+    expect(find.text('云同步登录'), findsNothing);
+  });
+
+  testWidgets('已登录启动云同步：后台静默同步一次并刷新曲库，不弹登录框', (tester) async {
+    final loggedIn = _SyncFakeEngine(loggedIn: true)
+      ..username = 'yinyue'
+      ..savedPass = 'saved';
+    await tester.pumpWidget(_wrap(
+      loggedIn,
+      const CloudSyncBootstrap(
+        initialDelay: Duration.zero,
+        child: Scaffold(body: Text('首页内容')),
+      ),
+    ));
+    await _pumpSteps(tester, 20);
+    expect(find.text('云同步登录'), findsNothing);
+    expect(loggedIn.runSyncCalls, 1);
+    expect(loggedIn.libraryCalls, greaterThan(0));
   });
 }

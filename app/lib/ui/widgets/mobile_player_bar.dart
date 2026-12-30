@@ -137,7 +137,7 @@ class _MobilePlayerBarState extends State<MobilePlayerBar> {
 
   Widget _likeButton(Song song, ColorScheme scheme) {
     final store = context.watch<LibraryStore>();
-    final liked = store.liked.any((e) => e.key == song.key);
+    final liked = store.isLiked(song);
     return _icon(
       liked ? Icons.favorite_rounded : Icons.favorite_border_rounded,
       () => store.toggleLike(song),

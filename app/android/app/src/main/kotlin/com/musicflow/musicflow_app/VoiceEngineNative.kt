@@ -35,8 +35,10 @@ import java.util.concurrent.atomic.AtomicInteger
  * - STANDBY restarts silently after 300ms on ERROR_NO_MATCH / ERROR_SPEECH_TIMEOUT.
  * - Phone calls / in-call audio modes release the microphone automatically.
  *
- * Contains NO cloud LLM and NO network upload logic of our own: only Android's
- * built-in SpeechRecognizer and TextToSpeech.
+ * Contains NO cloud LLM and NO network audio upload: prefers Android's built-in
+ * SpeechRecognizer when present, and falls back to on-device sherpa-onnx streaming
+ * recognition (LocalOfflineAsr) on devices without a system recognition service.
+ * TextToSpeech output remains Android's built-in TTS.
  */
 object VoiceEngineNative {
     private const val TAG = "MusicFlowVoice"
@@ -68,6 +70,7 @@ object VoiceEngineNative {
     private var desiredMode: RecogMode = RecogMode.OFF
 
     private var recognizer: SpeechRecognizer? = null
+    private var localSession: LocalOfflineAsr.Session? = null
     private var activeSessionMode: RecogMode = RecogMode.OFF
     @Volatile private var recognizerRunning = false
     @Volatile private var suppressSessionCallbacks = false
@@ -94,7 +97,33 @@ object VoiceEngineNative {
     fun attach(context: Context, ch: io.flutter.plugin.common.MethodChannel) {
         appContext = context.applicationContext
         channel = ch
+        LocalOfflineAsr.setEventSink { map -> handleLocalAsrInfraEvent(map) }
         runOnMain { ensureTts() }
+    }
+
+    private fun handleLocalAsrInfraEvent(map: Map<String, Any?>) {
+        if (map["type"] == "offlineModelReady") {
+            runOnMain {
+                val ctx = appContext
+                if (ctx != null && micEnabled && !speaking && !isSpeechAvailable(ctx) &&
+                    desiredMode == RecogMode.STANDBY) {
+                    applyDesiredMode(forceRestart = true)
+                }
+            }
+        }
+        sendEvent(map)
+    }
+
+    fun getOfflineAsrStatus(context: Context): Map<String, Any?> =
+        LocalOfflineAsr.statusMap(context.applicationContext)
+
+    fun downloadOfflineModel(urls: List<String>): Boolean {
+        val ctx = appContext ?: return false
+        return LocalOfflineAsr.startDownload(ctx, urls)
+    }
+
+    fun cancelOfflineModelDownload() {
+        LocalOfflineAsr.cancelDownload()
     }
 
     fun detachChannel(ch: io.flutter.plugin.common.MethodChannel) {
@@ -187,10 +216,22 @@ object VoiceEngineNative {
                 return@runOnMain
             }
             val ctx = appContext
-            if (ctx == null || !isSpeechAvailable(ctx)) {
+            if (ctx == null) {
                 ok = false
                 sendEvent(mapOf("type" to "unavailable"))
                 return@runOnMain
+            }
+            if (!isSpeechAvailable(ctx)) {
+                if (!LocalOfflineAsr.isSupportedOnDevice()) {
+                    ok = false
+                    sendEvent(mapOf("type" to "unavailable"))
+                    return@runOnMain
+                }
+                if (!LocalOfflineAsr.isModelReady(ctx)) {
+                    ok = false
+                    sendEvent(mapOf("type" to "offlineModelRequired"))
+                    return@runOnMain
+                }
             }
             desiredMode = RecogMode.STANDBY
             applyDesiredMode()
@@ -206,9 +247,20 @@ object VoiceEngineNative {
                 return@runOnMain
             }
             val ctx = appContext
-            if (ctx == null || !isSpeechAvailable(ctx)) {
+            if (ctx == null) {
                 sendEvent(mapOf("type" to "unavailable"))
                 return@runOnMain
+            }
+            if (!isSpeechAvailable(ctx)) {
+                if (!LocalOfflineAsr.isSupportedOnDevice()) {
+                    sendEvent(mapOf("type" to "unavailable"))
+                    return@runOnMain
+                }
+                if (!LocalOfflineAsr.isModelReady(ctx)) {
+                    desiredMode = if (backgroundWake || carScreenWake) RecogMode.STANDBY else RecogMode.OFF
+                    sendEvent(mapOf("type" to "offlineModelRequired"))
+                    return@runOnMain
+                }
             }
             desiredMode = RecogMode.COMMAND
             applyDesiredMode(forceRestart = true)
@@ -476,6 +528,7 @@ object VoiceEngineNative {
     }
 
     private fun stopRecognizerOnly() {
+        stopLocalSession()
         sessionGen++
         cancelSessionTimers()
         suppressSessionCallbacks = true
@@ -528,6 +581,21 @@ object VoiceEngineNative {
             scheduleStandbyRetryForMode(mode, 2000L)
             return
         }
+        if (!isSpeechAvailable(ctx)) {
+            if (!LocalOfflineAsr.isSupportedOnDevice()) {
+                desiredMode = RecogMode.OFF
+                sendEvent(mapOf("type" to "unavailable"))
+                return
+            }
+            if (!LocalOfflineAsr.isModelReady(ctx)) {
+                desiredMode = RecogMode.OFF
+                sendEvent(mapOf("type" to "offlineModelRequired"))
+                return
+            }
+            startLocalSession(mode)
+            return
+        }
+        stopLocalSession()
         val r = ensureRecognizer(ctx) ?: return
 
         cancelSessionTimers()
@@ -571,6 +639,105 @@ object VoiceEngineNative {
             recognizerRunning = false
             activeSessionMode = RecogMode.OFF
             scheduleStandbyRestart(1500L)
+        }
+    }
+
+    private fun stopLocalSession() {
+        val s = localSession ?: return
+        localSession = null
+        try { s.stop() } catch (_: Throwable) {}
+    }
+
+    private fun startLocalSession(mode: RecogMode) {
+        val ctx = appContext ?: return
+        stopLocalSession()
+        cancelSessionTimers()
+        sessionGen++
+        val gen = sessionGen
+        suppressSessionCallbacks = false
+        activeSessionMode = mode
+        synchronized(lastPartialLock) { lastPartial = "" }
+        consecutiveAudioErrors = 0
+
+        val session = LocalOfflineAsr.Session(
+            ctx, mode == RecogMode.COMMAND,
+            object : LocalOfflineAsr.SessionCallback {
+                override fun onCommandPartial(text: String) {
+                    mainHandler.post {
+                        if (gen != sessionGen || !recognizerRunning ||
+                            activeSessionMode != RecogMode.COMMAND || suppressSessionCallbacks) return@post
+                        if (!micEnabled || speaking) return@post
+                        sendEvent(mapOf("type" to "partial", "text" to text, "mode" to "command"))
+                    }
+                }
+
+                override fun onStandbySegment(text: String) {
+                    mainHandler.post {
+                        if (gen != sessionGen || !recognizerRunning ||
+                            activeSessionMode != RecogMode.STANDBY || suppressSessionCallbacks) return@post
+                        if (!micEnabled || speaking || desiredMode != RecogMode.STANDBY) return@post
+                        sendEvent(mapOf("type" to "utterance", "text" to text, "mode" to "standby"))
+                    }
+                }
+
+                override fun onCommandFinished(text: String) {
+                    mainHandler.post {
+                        if (gen != sessionGen || activeSessionMode != mode) return@post
+                        stopLocalSession()
+                        recognizerRunning = false
+                        activeSessionMode = RecogMode.OFF
+                        suppressSessionCallbacks = true
+                        if (!micEnabled) return@post
+                        if (text.isNotEmpty()) {
+                            sendEvent(mapOf("type" to "utterance", "text" to text, "mode" to "command"))
+                        } else {
+                            sendEvent(mapOf("type" to "commandTimeout", "mode" to "command"))
+                            if (desiredMode == RecogMode.COMMAND) {
+                                desiredMode = if (backgroundWake || carScreenWake) {
+                                    RecogMode.STANDBY
+                                } else {
+                                    RecogMode.OFF
+                                }
+                                if (!speaking) applyDesiredMode()
+                            }
+                        }
+                    }
+                }
+
+                override fun onSessionAudioError() {
+                    mainHandler.post {
+                        if (gen != sessionGen || activeSessionMode != mode) return@post
+                        localSession = null
+                        recognizerRunning = false
+                        activeSessionMode = RecogMode.OFF
+                        suppressSessionCallbacks = true
+                        if (!micEnabled || speaking || desiredMode == RecogMode.OFF) return@post
+                        consecutiveAudioErrors++
+                        if (consecutiveAudioErrors >= 4 || mode == RecogMode.COMMAND) {
+                            desiredMode = RecogMode.OFF
+                            sendEvent(mapOf("type" to "micReleased", "code" to -1))
+                        } else {
+                            scheduleStandbyRestart(1500L)
+                        }
+                    }
+                }
+            })
+
+        localSession = session
+        recognizerRunning = true
+        try {
+            session.start()
+        } catch (t: Throwable) {
+            Log.w(TAG, "failed to start local ASR session", t)
+            localSession = null
+            recognizerRunning = false
+            activeSessionMode = RecogMode.OFF
+            if (mode == RecogMode.STANDBY) {
+                scheduleStandbyRestart(1500L)
+            } else {
+                desiredMode = RecogMode.OFF
+                sendEvent(mapOf("type" to "commandTimeout", "mode" to "command"))
+            }
         }
     }
 

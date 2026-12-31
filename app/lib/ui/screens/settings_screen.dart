@@ -16,6 +16,7 @@ import '../../core/player_controller.dart';
 import '../../core/settings_store.dart';
 import '../../core/theme_store.dart';
 import '../../core/update_service.dart';
+import '../../core/voice_assistant_service.dart';
 import '../responsive.dart';
 import '../widgets/section_card.dart';
 import '../themes.dart';
@@ -92,6 +93,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
     _activeId = _normalizeSection(widget.initialSection);
     _loadEngineInfo();
     unawaited(_loadCacheUsage());
+    VoiceAssistantService.instance.addListener(_onVoiceModelStateChanged);
+    unawaited(VoiceAssistantService.instance.refreshOfflineModelStatus());
     if (widget.initialSection != null) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted) _scrollTo(_activeId);
@@ -111,8 +114,13 @@ class _SettingsScreenState extends State<SettingsScreen> {
     }
   }
 
+  void _onVoiceModelStateChanged() {
+    if (mounted) setState(() {});
+  }
+
   @override
   void dispose() {
+    VoiceAssistantService.instance.removeListener(_onVoiceModelStateChanged);
     _scrollCtrl.dispose();
     super.dispose();
   }
@@ -931,7 +939,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 ),
               ),
           ]),
-          SectionGroupTitle('纯系统语音助手（不依赖大模型 API）',
+          SectionGroupTitle('语音助手（无大模型 API，支持端侧离线）',
               trailing: null),
           SectionCard(children: [
             sectionCardTile(
@@ -1001,6 +1009,51 @@ class _SettingsScreenState extends State<SettingsScreen> {
               onTap: () =>
                   _setVoiceSwitch(settings, 'steering', !settings.voiceSteeringKey),
             ),
+            if (defaultTargetPlatform == TargetPlatform.android) ...[
+              sectionCardTile(
+                context: context,
+                icon: Icons.offline_bolt_outlined,
+                title: '端侧离线语音模型（无系统识别时兜底）',
+                subtitle: VoiceAssistantService.instance.offlineModelDownloading
+                    ? '正在下载本地语音模型… ${(VoiceAssistantService.instance.offlineModelProgress.clamp(0.0, 1.0) * 100).round()}%'
+                    : VoiceAssistantService.instance.offlineModelReady
+                        ? '已就绪，无系统语音服务的机型自动使用，全程本地识别不上传'
+                        : '未下载（约 21 MB，仅首次下载，之后完全离线识别）',
+                trailing: VoiceAssistantService.instance.offlineModelDownloading
+                    ? TextButton(
+                        onPressed: () => unawaited(VoiceAssistantService
+                            .instance.cancelOfflineModelDownload()),
+                        child: const Text('取消', style: TextStyle(fontSize: 12)),
+                      )
+                    : TextButton(
+                        key: const Key('settings_download_offline_model'),
+                        onPressed: () => unawaited(VoiceAssistantService.instance
+                            .downloadOfflineModel(
+                                resumeVoiceAfter: false, forVoicePrompt: false)),
+                        child: Text(
+                            VoiceAssistantService.instance.offlineModelReady
+                                ? '重新下载'
+                                : '下载',
+                            style: const TextStyle(fontSize: 12)),
+                      ),
+                onTap: () {
+                  if (!VoiceAssistantService.instance.offlineModelDownloading) {
+                    unawaited(VoiceAssistantService.instance
+                        .downloadOfflineModel(
+                            resumeVoiceAfter: false, forVoicePrompt: false));
+                  }
+                },
+              ),
+              if (VoiceAssistantService.instance.offlineModelDownloading)
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(20, 0, 20, 12),
+                  child: LinearProgressIndicator(
+                    value: VoiceAssistantService.instance.offlineModelProgress
+                        .clamp(0.0, 1.0),
+                    minHeight: 4,
+                  ),
+                ),
+            ],
           ]),
         ];
 

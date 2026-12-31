@@ -240,6 +240,8 @@ class _Env {
   bool speechAvailable = true;
   bool micPermissionGranted = true;
   bool startStandbyResult = true;
+  Map<String, dynamic>? offlineStatus;
+  bool downloadOfflineResult = true;
 
   Future<void> cleanUp(WidgetTester tester) async {
     svc.closeOverlayFromUser();
@@ -294,6 +296,10 @@ void main() {
           return env.micPermissionGranted;
         case 'startStandby':
           return env.startStandbyResult;
+        case 'getOfflineAsrStatus':
+          return env.offlineStatus;
+        case 'downloadOfflineAsrModel':
+          return env.downloadOfflineResult;
         default:
           return true;
       }
@@ -1097,6 +1103,244 @@ void main() {
     await tester.pump(const Duration(seconds: 3));
     await tester.pump();
     expect(env.svc.phase, VoicePhase.listening);
+
+    await env.cleanUp(tester);
+  });
+
+  testWidgets('无系统语音服务但本地模型已就绪：手动收音与待机唤醒直接走端侧，不弹错误卡', (tester) async {
+    final env = await boot(tester);
+    env.settings.setVoiceTtsEnabled(false);
+    env.settings.setVoiceContinuousChat(false);
+    env.speechAvailable = false;
+    env.offlineStatus = {
+      'supported': true,
+      'modelReady': true,
+      'downloading': false,
+      'progress': 1.0,
+    };
+
+    // Wake enabled in context starts standby without error latch.
+    env.settings.setVoiceWakeCarScreen(true);
+    env.svc.setCarScreenOpen(true);
+    await env.svc.syncFromSettings(force: true);
+    await tester.pump();
+    expect(env.svc.phase, VoicePhase.standby);
+    expect(env.svc.standbyBlockedByError, isFalse);
+    expect(env.svc.isOverlayShowing, isFalse);
+
+    // Wake word utterance from local backend behaves exactly like system ASR.
+    await env.svc.handleVoiceEvent(
+        {'type': 'utterance', 'mode': 'standby', 'text': '小乐小乐'});
+    await tester.pump();
+    expect(env.svc.phase, VoicePhase.listening);
+    expect(env.svc.showDownloadOfflineModel, isFalse);
+    expect(nativeMethods(env), contains('beepThenListen'));
+
+    env.svc.closeOverlayFromUser();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 100));
+
+    // Manual tap also bypasses missing system recognizer when model is ready.
+    await env.svc.triggerManualVoice();
+    await tester.pump();
+    expect(env.svc.phase, VoicePhase.listening);
+    expect(env.svc.standbyBlockedByError, isFalse);
+    expect(nativeMethods(env), isNot(contains('downloadOfflineAsrModel')));
+
+    await env.cleanUp(tester);
+  });
+
+  testWidgets('无系统识别且模型未下载：显示本地下载卡，下载进度可见，就绪后自动解锁恢复待机', (tester) async {
+    final env = await boot(tester);
+    env.settings.setVoiceTtsEnabled(false);
+    env.settings.setVoiceWakeCarScreen(true);
+    env.svc.setCarScreenOpen(true);
+    env.speechAvailable = false;
+    env.startStandbyResult = false;
+    env.offlineStatus = {
+      'supported': true,
+      'modelReady': false,
+      'downloading': false,
+      'progress': 0.0,
+    };
+    await env.svc.syncFromSettings(force: true);
+    await tester.pump();
+
+    await env.svc.handleVoiceEvent({'type': 'offlineModelRequired'});
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 30));
+
+    expect(env.svc.standbyBlockedByError, isTrue);
+    expect(env.svc.showDownloadOfflineModel, isTrue);
+    expect(env.svc.showOpenSettings, isTrue);
+    expect(env.svc.phase, VoicePhase.idle);
+    expect(find.byKey(const Key('voice_download_offline_model')), findsOneWidget);
+    expect(find.byKey(const Key('voice_open_settings')), findsOneWidget);
+    expect(find.textContaining('离线识别'), findsWidgets);
+
+    await tester.tap(find.byKey(const Key('voice_download_offline_model')));
+    await tester.pump();
+    expect(env.svc.offlineModelDownloading, isTrue);
+    expect(nativeMethods(env), contains('downloadOfflineAsrModel'));
+    expect(find.byKey(const Key('voice_offline_model_progress')), findsOneWidget);
+
+    final dlCall = env.calls.lastWhere((c) => c.method == 'downloadOfflineAsrModel');
+    final dlArgs = dlCall.arguments as Map;
+    final urls = (dlArgs['urls'] as List).cast<String>();
+    expect(urls.first, startsWith('https://github.com/k2-fsa/sherpa-onnx/'));
+    expect(urls.length, greaterThan(1));
+
+    await env.svc.handleVoiceEvent(
+        {'type': 'offlineModelProgress', 'progress': 0.42, 'stage': 'download'});
+    await tester.pump();
+    expect(env.svc.offlineModelProgress, closeTo(0.42, 0.001));
+    expect(find.byKey(const Key('voice_offline_model_progress_label')), findsOneWidget);
+    expect(tester.takeException(), isNull);
+
+    env.startStandbyResult = true;
+    env.offlineStatus = {
+      'supported': true,
+      'modelReady': true,
+      'downloading': false,
+      'progress': 1.0,
+    };
+    await env.svc.handleVoiceEvent({'type': 'offlineModelReady'});
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+
+    expect(env.svc.offlineModelReady, isTrue);
+    expect(env.svc.offlineModelDownloading, isFalse);
+    expect(env.svc.standbyBlockedByError, isFalse);
+    expect(env.svc.showDownloadOfflineModel, isFalse);
+    expect(env.svc.showOpenSettings, isFalse);
+    expect(env.svc.phase, VoicePhase.standby);
+    expect(env.svc.isOverlayShowing, isFalse);
+
+    await env.cleanUp(tester);
+  });
+
+  testWidgets('无系统识别时手动点语音：自动开始下载本地模型并在就绪后直接进入收音', (tester) async {
+    final env = await boot(tester);
+    env.speechAvailable = false;
+    env.offlineStatus = {
+      'supported': true,
+      'modelReady': false,
+      'downloading': false,
+      'progress': 0.0,
+    };
+
+    await env.svc.triggerManualVoice();
+    await tester.pump();
+    expect(env.svc.offlineModelDownloading, isTrue);
+    expect(env.svc.standbyBlockedByError, isTrue);
+    expect(nativeMethods(env), contains('downloadOfflineAsrModel'));
+    expect(find.byKey(const Key('voice_offline_model_progress')), findsOneWidget);
+
+    await env.svc.handleVoiceEvent({'type': 'offlineModelReady'});
+    await tester.pump();
+    expect(env.svc.phase, VoicePhase.listening);
+    expect(env.svc.standbyBlockedByError, isFalse);
+    expect(env.svc.showDownloadOfflineModel, isFalse);
+    expect(nativeMethods(env), contains('beepThenListen'));
+
+    await env.cleanUp(tester);
+  });
+
+  testWidgets('本地模型下载失败后可点按钮重试，不被永久锁死', (tester) async {
+    final env = await boot(tester);
+    env.settings.setVoiceTtsEnabled(false);
+    env.speechAvailable = false;
+    env.offlineStatus = {
+      'supported': true,
+      'modelReady': false,
+      'downloading': false,
+      'progress': 0.0,
+    };
+
+    await env.svc.triggerManualVoice();
+    await tester.pump();
+    expect(env.svc.offlineModelDownloading, isTrue);
+
+    await env.svc.handleVoiceEvent({
+      'type': 'offlineModelError',
+      'message': '本地语音模型下载失败，请检查网络连接后重试',
+    });
+    await tester.pump();
+    expect(env.svc.offlineModelDownloading, isFalse);
+    expect(env.svc.replyText, contains('下载失败'));
+    expect(find.byKey(const Key('voice_download_offline_model')), findsOneWidget);
+
+    final btn = tester.widget<FilledButton>(
+        find.byKey(const Key('voice_download_offline_model')));
+    expect(btn.onPressed, isNotNull);
+    await tester.tap(find.byKey(const Key('voice_download_offline_model')));
+    await tester.pump();
+    expect(env.svc.offlineModelDownloading, isTrue);
+
+    await env.cleanUp(tester);
+  });
+
+  testWidgets('从系统设置切回 App（resumed）自动重检解锁恢复待机，但不打断播报中的会话', (tester) async {
+    final env = await boot(tester);
+    env.settings.setVoiceTtsEnabled(false);
+    await openStandby(tester, env);
+    expect(env.svc.phase, VoicePhase.standby);
+
+    env.speechAvailable = false;
+    await env.svc.handleVoiceEvent({'type': 'unavailable'});
+    await tester.pump();
+    expect(env.svc.standbyBlockedByError, isTrue);
+    expect(env.svc.phase, VoicePhase.idle);
+
+    // Still unavailable on resume: latch stays, no stand-by churn.
+    env.svc.didChangeAppLifecycleState(AppLifecycleState.paused);
+    env.svc.didChangeAppLifecycleState(AppLifecycleState.resumed);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(env.svc.standbyBlockedByError, isTrue);
+    expect(env.svc.phase, VoicePhase.idle);
+
+    // User enabled system speech service in settings and came back.
+    env.speechAvailable = true;
+    env.svc.didChangeAppLifecycleState(AppLifecycleState.paused);
+    env.svc.didChangeAppLifecycleState(AppLifecycleState.resumed);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(env.svc.standbyBlockedByError, isFalse);
+    expect(env.svc.showOpenSettings, isFalse);
+    expect(env.svc.phase, VoicePhase.standby);
+    expect(env.svc.isOverlayShowing, isFalse);
+
+    // Active speaking session must never be reset by a lifecycle resume.
+    env.svc.phase = VoicePhase.speaking;
+    env.svc.didChangeAppLifecycleState(AppLifecycleState.paused);
+    env.svc.didChangeAppLifecycleState(AppLifecycleState.resumed);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(env.svc.phase, VoicePhase.speaking);
+
+    await env.cleanUp(tester);
+  });
+
+  testWidgets('小屏 640x360 下本地模型提示卡与进度条双按钮无溢出', (tester) async {
+    tester.view.physicalSize = const Size(640, 360);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(() {
+      tester.view.resetPhysicalSize();
+      tester.view.resetDevicePixelRatio();
+    });
+
+    final env = await boot(tester);
+    await env.svc.handleVoiceEvent({'type': 'offlineModelRequired'});
+    await tester.pump();
+    expect(find.byKey(const Key('voice_download_offline_model')), findsOneWidget);
+    expect(find.byKey(const Key('voice_open_settings')), findsOneWidget);
+
+    await env.svc.handleVoiceEvent(
+        {'type': 'offlineModelProgress', 'progress': 0.3, 'stage': 'download'});
+    await tester.pump();
+    expect(find.byKey(const Key('voice_offline_model_progress')), findsOneWidget);
+    expect(tester.takeException(), isNull);
 
     await env.cleanUp(tester);
   });

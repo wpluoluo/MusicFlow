@@ -73,6 +73,13 @@ android {
     }
 }
 
+dependencies {
+    // On-device streaming ASR runtime (single self-contained JNI library, ARM ABIs only).
+    implementation(files("libs/sherpa-onnx-static-link-onnxruntime-2.0.1.aar"))
+    // Pure-Java tar.bz2 reader for extracting the offline model archive once.
+    implementation("org.apache.commons:commons-compress:1.27.1")
+}
+
 flutter {
     source = "../.."
 }

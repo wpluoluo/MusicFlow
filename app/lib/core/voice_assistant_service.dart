@@ -12,15 +12,17 @@ import 'models.dart';
 import 'player_controller.dart';
 import 'play_mode.dart';
 import 'settings_store.dart';
+import 'update_service.dart';
 import 'voice_command_parser.dart';
 
 enum VoicePhase { idle, standby, listening, executing, speaking }
 
 /// On-device voice assistant orchestrator.
 ///
-/// Uses ONLY Android's built-in SpeechRecognizer and TextToSpeech through the
-/// native [MethodChannel] `musicflow/voice`. Zero LLM APIs, zero API keys, zero
-/// audio uploads by our code.
+/// Uses Android's built-in SpeechRecognizer first, and automatically falls back
+/// to a local on-device streaming recognizer (sherpa-onnx) when the system has
+/// no recognition service, through [MethodChannel] `musicflow/voice`.
+/// Zero LLM APIs, zero API keys, zero cloud ASR / audio uploads by our code.
 ///
 /// Architecture:
 /// - Native owns the single SpeechRecognizer instance, partial/silence harvest,
@@ -57,6 +59,13 @@ class VoiceAssistantService extends ChangeNotifier with WidgetsBindingObserver {
   String heardText = '';
   String replyText = '';
   bool showOpenSettings = false;
+  bool offlineModelSupported = false;
+  bool offlineModelReady = false;
+  bool offlineModelDownloading = false;
+  double offlineModelProgress = 0.0;
+  String offlineModelStage = 'download';
+  String offlineModelError = '';
+  bool showDownloadOfflineModel = false;
 
   String _sessionBareHint = '正在聆听，说完停一下即可';
   String _lastSettingsSig = '';
@@ -65,6 +74,9 @@ class VoiceAssistantService extends ChangeNotifier with WidgetsBindingObserver {
   bool _executing = false;
   bool _ducked = false;
   bool _standbyBlockedByError = false;
+  bool _modelLatchActive = false;
+  bool _resumeVoiceAfterModelDownload = false;
+  bool _resumeRecheckInFlight = false;
   int _sessionGen = 0;
   String? _lastWakeKey;
 
@@ -146,6 +158,7 @@ class VoiceAssistantService extends ChangeNotifier with WidgetsBindingObserver {
       _channel.setMethodCallHandler(_onNativeCall);
     } catch (_) {}
 
+    unawaited(refreshOfflineModelStatus());
     await syncFromSettings(force: true);
   }
 
@@ -159,6 +172,38 @@ class VoiceAssistantService extends ChangeNotifier with WidgetsBindingObserver {
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     _appInForeground = state == AppLifecycleState.resumed;
+    if (state == AppLifecycleState.resumed && !_disposed) {
+      unawaited(_onAppResumedRecheck());
+    }
+  }
+
+  /// Returning from system settings must re-check speech availability so the
+  /// user never has to toggle wake switches off and on again. Never interrupts
+  /// an active listening / speaking / executing session.
+  Future<void> _onAppResumedRecheck() async {
+    if (_disposed || _resumeRecheckInFlight) return;
+    if (phase == VoicePhase.listening ||
+        phase == VoicePhase.speaking ||
+        phase == VoicePhase.executing) {
+      return;
+    }
+    _resumeRecheckInFlight = true;
+    try {
+      await refreshOfflineModelStatus();
+      if (_disposed) return;
+      if (_standbyBlockedByError) {
+        final cleared = await _tryClearStandbyBlock();
+        if (_disposed || !cleared || _standbyBlockedByError) return;
+        await _invoke('stopListening');
+        if (_disposed || _standbyBlockedByError) return;
+        phase = VoicePhase.idle;
+        _hideOverlay();
+      }
+      if (_disposed || _standbyBlockedByError) return;
+      await syncFromSettings(force: true);
+    } finally {
+      _resumeRecheckInFlight = false;
+    }
   }
 
   Future<T?> _invoke<T>(String method, [Object? args]) async {
@@ -238,11 +283,128 @@ class VoiceAssistantService extends ChangeNotifier with WidgetsBindingObserver {
     if (!_standbyBlockedByError) return true;
     final granted = await _invoke<bool>('hasRecordAudioPermission');
     if (_disposed || granted != true) return false;
+    var healthy = false;
     final avail = await _invoke<bool>('isSpeechAvailable');
-    if (_disposed || avail == false) return false;
+    if (_disposed) return false;
+    if (avail == true) {
+      healthy = true;
+    } else {
+      final off = await _offlineStatusInfo();
+      if (_disposed) return false;
+      if (off != null && off.supported && off.modelReady) {
+        healthy = true;
+        offlineModelSupported = true;
+        offlineModelReady = true;
+      }
+    }
+    if (!healthy) return false;
     _standbyBlockedByError = false;
     showOpenSettings = false;
+    showDownloadOfflineModel = false;
+    _modelLatchActive = false;
     return true;
+  }
+
+  Future<({bool supported, bool modelReady, bool downloading})?>
+      _offlineStatusInfo() async {
+    final raw = await _invoke<Map>('getOfflineAsrStatus');
+    if (raw is! Map) return null;
+    return (
+      supported: raw['supported'] == true,
+      modelReady: raw['modelReady'] == true,
+      downloading: raw['downloading'] == true,
+    );
+  }
+
+  /// Queries native offline-model state (used by settings and lifecycle resume).
+  Future<void> refreshOfflineModelStatus() async {
+    final raw = await _invoke<Map>('getOfflineAsrStatus');
+    if (_disposed || raw is! Map) return;
+    offlineModelSupported = raw['supported'] == true;
+    offlineModelReady = raw['modelReady'] == true;
+    offlineModelDownloading = raw['downloading'] == true;
+    final p = raw['progress'];
+    if (p is num) offlineModelProgress = p.toDouble().clamp(0.0, 1.0);
+    if (offlineModelReady) offlineModelError = '';
+    _emit();
+  }
+
+  static const String _offlineModelGithubUrl =
+      'https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/'
+      'sherpa-onnx-streaming-zipformer-small-ctc-zh-int8-2025-04-01.tar.bz2';
+
+  /// Downloads the local ASR model once (with mirror fallback in native).
+  ///
+  /// When [forVoicePrompt] is true (default), shows the progress card and, once
+  /// installed, clears the latch and resumes standby (or starts listening right
+  /// away when [resumeVoiceAfter] is true). When started from the settings page
+  /// pass `forVoicePrompt: false` so no floating card covers settings.
+  Future<void> downloadOfflineModel({
+    bool resumeVoiceAfter = false,
+    bool forVoicePrompt = true,
+  }) async {
+    if (_disposed) return;
+    if (forVoicePrompt || _modelLatchActive) {
+      _resumeVoiceAfterModelDownload =
+          resumeVoiceAfter || _resumeVoiceAfterModelDownload;
+      _modelLatchActive = true;
+      _standbyBlockedByError = true;
+      showDownloadOfflineModel = true;
+      showOpenSettings = false;
+    }
+    if (offlineModelDownloading) {
+      if (forVoicePrompt) {
+        _showOverlay();
+        _emit();
+      }
+      return;
+    }
+
+    offlineModelSupported = true;
+    offlineModelDownloading = true;
+    offlineModelProgress = 0.0;
+    offlineModelStage = 'download';
+    offlineModelError = '';
+
+    if (_modelLatchActive) {
+      _sessionGen++;
+      _cancelAllSessionTimers();
+      _followUpActive = false;
+      _executing = false;
+      _releaseDuck();
+      _phaseSet(VoicePhase.idle);
+      heardText = '';
+      unawaited(_invoke('stopListening'));
+      unawaited(_invoke('stopSpeaking'));
+      replyText = '正在下载本地语音模型，下载一次后永久离线可用';
+      _showOverlay();
+    }
+    _emit();
+
+    final urls = <String>[
+      _offlineModelGithubUrl,
+      for (final b in updateMirrorBases) '$b$_offlineModelGithubUrl',
+    ];
+    final ok =
+        await _invoke<bool>('downloadOfflineAsrModel', {'urls': urls});
+    if (_disposed) return;
+    if (ok == false) {
+      offlineModelDownloading = false;
+      _resumeVoiceAfterModelDownload = false;
+      offlineModelError = '当前设备无法启动本地语音模型下载';
+      if (_modelLatchActive) {
+        replyText = offlineModelError;
+        showDownloadOfflineModel = true;
+        showOpenSettings = true;
+      }
+      _emit();
+    }
+  }
+
+  Future<void> cancelOfflineModelDownload() async {
+    if (!offlineModelDownloading) return;
+    _resumeVoiceAfterModelDownload = false;
+    await _invoke('cancelOfflineAsrDownload');
   }
 
   Future<dynamic> _onNativeCall(MethodCall call) async {
@@ -344,6 +506,85 @@ class VoiceAssistantService extends ChangeNotifier with WidgetsBindingObserver {
             '这台设备未检测到可用的系统语音识别服务，请先启用系统语音服务');
         break;
 
+      case 'offlineModelRequired':
+        await _blockForOfflineModelNeeded();
+        break;
+
+      case 'offlineModelProgress':
+        offlineModelDownloading = true;
+        offlineModelError = '';
+        final p = args['progress'];
+        if (p is num) offlineModelProgress = p.toDouble().clamp(0.0, 1.0);
+        final stage = (args['stage'] ?? '').toString();
+        if (stage.isNotEmpty) offlineModelStage = stage;
+        _emit();
+        break;
+
+      case 'offlineModelReady':
+        final handleVoiceUi =
+            _modelLatchActive || _resumeVoiceAfterModelDownload;
+        final resumeVoice = _resumeVoiceAfterModelDownload;
+        _modelLatchActive = false;
+        _resumeVoiceAfterModelDownload = false;
+        offlineModelSupported = true;
+        offlineModelReady = true;
+        offlineModelDownloading = false;
+        offlineModelProgress = 1.0;
+        offlineModelStage = 'done';
+        offlineModelError = '';
+        if (handleVoiceUi) {
+          _standbyBlockedByError = false;
+          showDownloadOfflineModel = false;
+          showOpenSettings = false;
+        }
+        _emit();
+        if (handleVoiceUi) {
+          if (resumeVoice && CarVoiceBridge.micEnabled.value) {
+            await _startActiveSession(fromManualTap: true);
+          } else {
+            if (phase == VoicePhase.idle) _hideOverlay();
+            await syncFromSettings(force: true);
+          }
+        } else if (!_standbyBlockedByError &&
+            (phase == VoicePhase.idle || phase == VoicePhase.standby)) {
+          await syncFromSettings(force: true);
+        }
+        break;
+
+      case 'offlineModelError':
+        offlineModelDownloading = false;
+        _resumeVoiceAfterModelDownload = false;
+        final msg = (args['message'] ?? '').toString().trim();
+        offlineModelError = msg.isEmpty ? '本地语音模型下载失败，请重试' : msg;
+        if (_modelLatchActive || isOverlayShowing) {
+          _standbyBlockedByError = true;
+          _sessionGen++;
+          _cancelAllSessionTimers();
+          _releaseDuck();
+          _phaseSet(VoicePhase.idle);
+          showOpenSettings = false;
+          showDownloadOfflineModel = true;
+          await _presentReply(offlineModelError,
+              speak: false, allowFollowUp: false, sticky: true);
+          if (_disposed || !_standbyBlockedByError) return;
+          _phaseSet(VoicePhase.idle);
+          showDownloadOfflineModel = true;
+          showOpenSettings = false;
+        }
+        _emit();
+        break;
+
+      case 'offlineModelCancelled':
+        offlineModelDownloading = false;
+        _resumeVoiceAfterModelDownload = false;
+        if (_modelLatchActive && isOverlayShowing && !offlineModelReady) {
+          replyText = '已暂停本地模型下载。模型约 21 MB，下载一次后完全离线可用';
+          showDownloadOfflineModel = true;
+          showOpenSettings = true;
+        }
+        _emit();
+        break;
+
       case 'micState':
         final enabled = args['enabled'] is bool ? args['enabled'] as bool : true;
         CarVoiceBridge.micEnabled.value = enabled;
@@ -364,6 +605,8 @@ class VoiceAssistantService extends ChangeNotifier with WidgetsBindingObserver {
 
   Future<void> _blockStandbyForError(String message) async {
     _standbyBlockedByError = true;
+    _modelLatchActive = false;
+    showDownloadOfflineModel = false;
     _sessionGen++;
     _cancelAllSessionTimers();
     _followUpActive = false;
@@ -376,6 +619,37 @@ class VoiceAssistantService extends ChangeNotifier with WidgetsBindingObserver {
     await _presentReply(message, speak: false, allowFollowUp: false, sticky: true);
     if (_disposed || !_standbyBlockedByError) return;
     _phaseSet(VoicePhase.idle);
+    showOpenSettings = true;
+    _emit();
+  }
+
+  Future<void> _blockForOfflineModelNeeded() async {
+    offlineModelReady = false;
+    if (offlineModelDownloading) {
+      _modelLatchActive = true;
+      _standbyBlockedByError = true;
+      _emit();
+      return;
+    }
+    _standbyBlockedByError = true;
+    _modelLatchActive = true;
+    _sessionGen++;
+    _cancelAllSessionTimers();
+    _followUpActive = false;
+    _executing = false;
+    _releaseDuck();
+    _phaseSet(VoicePhase.idle);
+    showDownloadOfflineModel = true;
+    showOpenSettings = true;
+    offlineModelError = '';
+    unawaited(_invoke('stopSpeaking'));
+    unawaited(_invoke('stopListening'));
+    await _presentReply(
+        '这台设备没有系统语音识别服务。可下载端侧本地语音模型（约 21 MB），仅首次下载，之后完全离线识别',
+        speak: false, allowFollowUp: false, sticky: true);
+    if (_disposed || !_standbyBlockedByError) return;
+    _phaseSet(VoicePhase.idle);
+    showDownloadOfflineModel = true;
     showOpenSettings = true;
     _emit();
   }
@@ -404,7 +678,24 @@ class VoiceAssistantService extends ChangeNotifier with WidgetsBindingObserver {
 
     final avail = await _invoke<bool>('isSpeechAvailable');
     if (_disposed) return;
-    if (avail == false) {
+    if (avail != true) {
+      final off = await _offlineStatusInfo();
+      if (_disposed) return;
+      if (off != null && off.supported) {
+        offlineModelSupported = true;
+        if (off.modelReady) {
+          offlineModelReady = true;
+          _modelLatchActive = false;
+          _standbyBlockedByError = false;
+          showOpenSettings = false;
+          showDownloadOfflineModel = false;
+          await _startActiveSession(fromManualTap: true);
+          return;
+        }
+        await downloadOfflineModel(
+            resumeVoiceAfter: true, forVoicePrompt: true);
+        return;
+      }
       await _blockStandbyForError('这台设备没有可用的系统语音识别服务，请在系统设置中开启');
       return;
     }
@@ -412,6 +703,8 @@ class VoiceAssistantService extends ChangeNotifier with WidgetsBindingObserver {
     // Verified healthy explicit user retry: release any prior error latch.
     _standbyBlockedByError = false;
     showOpenSettings = false;
+    showDownloadOfflineModel = false;
+    _modelLatchActive = false;
     await _startActiveSession(fromManualTap: true);
   }
 
@@ -425,6 +718,7 @@ class VoiceAssistantService extends ChangeNotifier with WidgetsBindingObserver {
     _cancelAllSessionTimers();
     _followUpActive = false;
     showOpenSettings = false;
+    showDownloadOfflineModel = false;
     _sessionBareQueryAllowed = true;
     _sessionBareHint = fromManualTap ? '请说出歌名或指令' : '我在听，请说…';
 
@@ -1163,6 +1457,9 @@ class VoiceAssistantService extends ChangeNotifier with WidgetsBindingObserver {
     if (_disposed) return;
     if (_standbyBlockedByError) {
       // Latched error: close the card only; never resurrect standby here.
+      // A running model download continues in background; dropping the flag
+      // avoids popping the mic open unexpectedly if it was a manual download.
+      _resumeVoiceAfterModelDownload = false;
       _endSessionToIdle(stopNative: true);
       return;
     }
@@ -1195,6 +1492,13 @@ class VoiceAssistantService extends ChangeNotifier with WidgetsBindingObserver {
       onQuickRoam: () => unawaited(_runQuickRoam()),
       onOpenSpeechSettings:
           showOpenSettings ? () => unawaited(openSpeechSettings()) : null,
+      offlineModelDownloading: offlineModelDownloading,
+      offlineModelProgress: offlineModelProgress,
+      offlineModelStage: offlineModelStage,
+      onDownloadOfflineModel: showDownloadOfflineModel
+          ? () => unawaited(downloadOfflineModel(
+              resumeVoiceAfter: false, forVoicePrompt: true))
+          : null,
     );
   }
 
@@ -1300,6 +1604,16 @@ class VoiceAssistantService extends ChangeNotifier with WidgetsBindingObserver {
   void resetForTest() {
     _sessionGen++;
     _standbyBlockedByError = false;
+    _modelLatchActive = false;
+    _resumeVoiceAfterModelDownload = false;
+    _resumeRecheckInFlight = false;
+    offlineModelSupported = false;
+    offlineModelReady = false;
+    offlineModelDownloading = false;
+    offlineModelProgress = 0.0;
+    offlineModelStage = 'download';
+    offlineModelError = '';
+    showDownloadOfflineModel = false;
     _lastWakeKey = null;
     _cancelAllSessionTimers();
     _hideOverlay();

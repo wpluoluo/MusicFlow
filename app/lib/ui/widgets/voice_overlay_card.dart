@@ -21,6 +21,10 @@ class VoiceOverlayCard extends StatelessWidget {
     required this.onQuickPlayPause,
     required this.onQuickRoam,
     this.onOpenSpeechSettings,
+    this.offlineModelDownloading = false,
+    this.offlineModelProgress = 0.0,
+    this.offlineModelStage = 'download',
+    this.onDownloadOfflineModel,
   });
 
   final String statusLabel;
@@ -35,6 +39,10 @@ class VoiceOverlayCard extends StatelessWidget {
   final VoidCallback onQuickPlayPause;
   final VoidCallback onQuickRoam;
   final VoidCallback? onOpenSpeechSettings;
+  final bool offlineModelDownloading;
+  final double offlineModelProgress;
+  final String offlineModelStage;
+  final VoidCallback? onDownloadOfflineModel;
 
   @override
   Widget build(BuildContext context) {
@@ -155,18 +163,68 @@ class VoiceOverlayCard extends StatelessWidget {
                                       color: scheme.onSurface
                                           .withValues(alpha: 0.65)),
                                 ),
-                              if (onOpenSpeechSettings != null) ...[
+                              if (offlineModelDownloading) ...[
                                 const SizedBox(height: 12),
-                                Align(
-                                  alignment: Alignment.centerLeft,
-                                  child: FilledButton.tonalIcon(
-                                    key: const Key('voice_open_settings'),
-                                    onPressed: onOpenSpeechSettings,
-                                    icon: const Icon(Icons.settings_rounded,
-                                        size: 20),
-                                    label: const Text('去开启系统语音服务',
-                                        style: TextStyle(fontSize: 15)),
+                                ClipRRect(
+                                  borderRadius: BorderRadius.circular(8),
+                                  child: LinearProgressIndicator(
+                                    key: const Key(
+                                        'voice_offline_model_progress'),
+                                    value: offlineModelProgress
+                                        .clamp(0.0, 1.0),
+                                    minHeight: 6,
                                   ),
+                                ),
+                                const SizedBox(height: 6),
+                                Text(
+                                  offlineModelStage == 'extract'
+                                      ? '正在解压校验本地语音模型…'
+                                      : '正在下载本地语音模型… ${(offlineModelProgress.clamp(0.0, 1.0) * 100).round()}%',
+                                  key: const Key(
+                                      'voice_offline_model_progress_label'),
+                                  style: TextStyle(
+                                      fontSize: 13,
+                                      color: scheme.onSurface
+                                          .withValues(alpha: 0.65)),
+                                ),
+                              ],
+                              if (onDownloadOfflineModel != null ||
+                                  onOpenSpeechSettings != null) ...[
+                                const SizedBox(height: 12),
+                                Wrap(
+                                  spacing: 10,
+                                  runSpacing: 8,
+                                  children: [
+                                    if (onDownloadOfflineModel != null)
+                                      FilledButton.icon(
+                                        key: const Key(
+                                            'voice_download_offline_model'),
+                                        onPressed: offlineModelDownloading
+                                            ? null
+                                            : onDownloadOfflineModel,
+                                        icon: Icon(
+                                            offlineModelDownloading
+                                                ? Icons.downloading_rounded
+                                                : Icons.download_rounded,
+                                            size: 20),
+                                        label: Text(
+                                            offlineModelDownloading
+                                                ? '下载中'
+                                                : '下载本地语音模型（约 21 MB）',
+                                            style:
+                                                const TextStyle(fontSize: 15)),
+                                      ),
+                                    if (onOpenSpeechSettings != null)
+                                      FilledButton.tonalIcon(
+                                        key: const Key('voice_open_settings'),
+                                        onPressed: onOpenSpeechSettings,
+                                        icon: const Icon(
+                                            Icons.settings_rounded,
+                                            size: 20),
+                                        label: const Text('去开启系统语音服务',
+                                            style: TextStyle(fontSize: 15)),
+                                      ),
+                                  ],
                                 ),
                               ],
                               const SizedBox(height: 18),

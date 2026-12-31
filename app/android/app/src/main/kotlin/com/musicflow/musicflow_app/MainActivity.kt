@@ -213,30 +213,57 @@ class MainActivity : AudioServiceActivity() {
                 }
                 "isSpeechAvailable" -> result.success(
                     VoiceEngineNative.isSpeechAvailable(applicationContext))
+                "getOfflineAsrStatus" -> result.success(
+                    VoiceEngineNative.getOfflineAsrStatus(applicationContext))
+                "downloadOfflineAsrModel" -> {
+                    val urls = call.argument<List<String>>("urls") ?: emptyList()
+                    result.success(VoiceEngineNative.downloadOfflineModel(urls))
+                }
+                "cancelOfflineAsrDownload" -> {
+                    VoiceEngineNative.cancelOfflineModelDownload()
+                    result.success(true)
+                }
                 "hasRecordAudioPermission" -> result.success(
                     VoiceEngineNative.hasMicPermission())
                 "requestRecordAudio" -> requestRecordAudioPermission(result)
                 "openSpeechSettings" -> {
-                    openVoiceInputSettings()
-                    result.success(true)
+                    result.success(openVoiceInputSettings())
                 }
                 else -> result.notImplemented()
             }
         }
     }
 
-    private fun openVoiceInputSettings() {
-        val intents = listOf(
-            Intent("android.settings.VOICE_INPUT_SETTINGS"),
-            Intent(android.provider.Settings.ACTION_SETTINGS))
-        for (i in intents) {
+    private fun openVoiceInputSettings(): Boolean {
+        val candidates = mutableListOf<Intent>()
+        val isHuawei = Build.MANUFACTURER.equals("HUAWEI", ignoreCase = true) ||
+            Build.BRAND.equals("HUAWEI", ignoreCase = true) ||
+            Build.BRAND.equals("HONOR", ignoreCase = true)
+        if (isHuawei) {
+            // HarmonyOS often routes generic VOICE_INPUT_SETTINGS to an input
+            // method's voice page; try HiVoice / Assistant settings first.
+            candidates.add(Intent().setClassName(
+                "com.huawei.voiceassistant",
+                "com.huawei.voiceassistant.settings.HivoiceSettingsActivity"))
+            candidates.add(Intent().setClassName(
+                "com.huawei.voiceassistant",
+                "com.huawei.voiceassistant.ui.activity.SettingActivity"))
+            candidates.add(Intent().setPackage("com.huawei.voiceassistant").apply {
+                action = "android.settings.VOICE_INPUT_SETTINGS"
+            })
+        }
+        candidates.add(Intent("android.settings.VOICE_INPUT_SETTINGS"))
+        candidates.add(Intent(android.provider.Settings.ACTION_SETTINGS))
+        for (i in candidates) {
             try {
                 i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                if (i.resolveActivity(packageManager) == null) continue
                 startActivity(i)
-                return
-            } catch (_: Exception) {
+                return true
+            } catch (_: Throwable) {
             }
         }
+        return false
     }
 
     override fun dispatchKeyEvent(event: android.view.KeyEvent): Boolean {

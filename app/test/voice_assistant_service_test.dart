@@ -766,30 +766,35 @@ void main() {
     await env.svc.handleVoiceEvent({'type': 'micState', 'enabled': true});
     expect(CarVoiceBridge.micEnabled.value, isTrue);
 
-    // Speech recognizer service missing on device.
+    // Speech recognizer service missing on device: a compact bottom notice
+    // explains it and offers settings, never a full-screen blocking card.
     env.speechAvailable = false;
     await env.svc.triggerManualVoice();
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 50));
-    expect(env.svc.showOpenSettings, isTrue);
+    expect(env.svc.standbyBlockedByError, isTrue);
     expect(env.svc.phase, VoicePhase.idle);
     expect(env.svc.followUpWindowActive, isFalse);
     expect(env.svc.isDucked, isFalse);
-    expect(find.byKey(const Key('voice_open_settings')), findsOneWidget);
+    expect(env.svc.isOverlayShowing, isFalse);
+    expect(find.byKey(const Key('voice_overlay_card')), findsNothing);
+    expect(find.byKey(const Key('voice_notice_banner')), findsOneWidget);
+    expect(find.byKey(const Key('voice_notice_action')), findsOneWidget);
 
-    await tester.tap(find.byKey(const Key('voice_open_settings')));
+    await tester.tap(find.byKey(const Key('voice_notice_action')));
     await tester.pump();
     expect(nativeMethods(env), contains('openSpeechSettings'));
 
-    // Sticky guidance card must not auto-hide and must not restart listening.
+    // The notice stays until dismissed and must not restart listening.
     await tester.pump(const Duration(seconds: 10));
     await tester.pump();
-    expect(find.byKey(const Key('voice_open_settings')), findsOneWidget);
+    expect(find.byKey(const Key('voice_notice_banner')), findsOneWidget);
     expect(env.svc.phase, VoicePhase.idle);
 
     // Mic permission denied path.
-    env.svc.closeOverlayFromUser();
+    await tester.tap(find.byKey(const Key('voice_notice_close')));
     await tester.pump();
+    expect(find.byKey(const Key('voice_notice_banner')), findsNothing);
     env.speechAvailable = true;
     env.micPermissionGranted = false;
     await env.svc.triggerManualVoice();
@@ -798,6 +803,7 @@ void main() {
     expect(env.svc.phase, VoicePhase.idle);
     expect(env.svc.replyText, contains('麦克风权限'));
     expect(env.svc.isDucked, isFalse);
+    expect(find.byKey(const Key('voice_notice_banner')), findsOneWidget);
 
     await env.cleanUp(tester);
   });
@@ -936,7 +942,7 @@ void main() {
     await env.cleanUp(tester);
   });
 
-  testWidgets('needPermission 闭锁不自动申请权限、不拉起待机，手动重试恢复', (tester) async {
+  testWidgets('needPermission 闭锁静默不自动申请权限、不拉起待机，手动重试恢复', (tester) async {
     final env = await boot(tester);
     await openStandby(tester, env);
     expect(env.svc.phase, VoicePhase.standby);
@@ -950,19 +956,21 @@ void main() {
     await tester.pump();
     expect(env.svc.phase, VoicePhase.idle);
     expect(env.svc.standbyBlockedByError, isTrue);
-    expect(env.svc.showOpenSettings, isTrue);
-    expect(find.byKey(const Key('voice_open_settings')), findsOneWidget);
+    // Automatic failures stay silent: no overlay and no bottom notice.
+    expect(env.svc.isOverlayShowing, isFalse);
+    expect(find.byKey(const Key('voice_overlay_card')), findsNothing);
+    expect(find.byKey(const Key('voice_notice_banner')), findsNothing);
     expect(countCall('requestRecordAudio'), reqBefore);
     expect(countCall('startStandby'), standbyBefore);
 
-    // Sticky error survives long waits and repeated native error callbacks.
+    // Latch survives long waits and repeated native error callbacks.
     await env.svc.handleVoiceEvent({'type': 'unavailable'});
     await env.svc.handleVoiceEvent({'type': 'needPermission'});
     await tester.pump(const Duration(seconds: 10));
     await tester.pump();
     expect(env.svc.phase, VoicePhase.idle);
     expect(env.svc.replyText, contains('麦克风权限'));
-    expect(find.byKey(const Key('voice_open_settings')), findsOneWidget);
+    expect(find.byKey(const Key('voice_notice_banner')), findsNothing);
     expect(countCall('requestRecordAudio'), reqBefore);
     expect(countCall('startStandby'), standbyBefore);
 
@@ -1133,7 +1141,7 @@ void main() {
         {'type': 'utterance', 'mode': 'standby', 'text': '小乐小乐'});
     await tester.pump();
     expect(env.svc.phase, VoicePhase.listening);
-    expect(env.svc.showDownloadOfflineModel, isFalse);
+    expect(find.byKey(const Key('voice_notice_banner')), findsNothing);
     expect(nativeMethods(env), contains('beepThenListen'));
 
     env.svc.closeOverlayFromUser();
@@ -1150,7 +1158,7 @@ void main() {
     await env.cleanUp(tester);
   });
 
-  testWidgets('无系统识别且模型未下载：显示本地下载卡，下载进度可见，就绪后自动解锁恢复待机', (tester) async {
+  testWidgets('无系统识别且模型未下载：待机静默闭锁不弹窗，点语音才在底部轻提示下载并显示进度', (tester) async {
     final env = await boot(tester);
     env.settings.setVoiceTtsEnabled(false);
     env.settings.setVoiceWakeCarScreen(true);
@@ -1166,23 +1174,29 @@ void main() {
     await env.svc.syncFromSettings(force: true);
     await tester.pump();
 
+    // Standby reporting "model needed" latches silently: no overlay, no
+    // notice, no quick-command buttons pushed at the user.
     await env.svc.handleVoiceEvent({'type': 'offlineModelRequired'});
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 30));
 
     expect(env.svc.standbyBlockedByError, isTrue);
-    expect(env.svc.showDownloadOfflineModel, isTrue);
-    expect(env.svc.showOpenSettings, isTrue);
     expect(env.svc.phase, VoicePhase.idle);
-    expect(find.byKey(const Key('voice_download_offline_model')), findsOneWidget);
-    expect(find.byKey(const Key('voice_open_settings')), findsOneWidget);
-    expect(find.textContaining('离线识别'), findsWidgets);
+    expect(env.svc.isOverlayShowing, isFalse);
+    expect(find.byKey(const Key('voice_overlay_card')), findsNothing);
+    expect(find.byKey(const Key('voice_notice_banner')), findsNothing);
+    expect(nativeMethods(env), isNot(contains('downloadOfflineAsrModel')));
 
-    await tester.tap(find.byKey(const Key('voice_download_offline_model')));
+    // Explicit voice tap starts the download with a compact bottom notice.
+    await env.svc.triggerManualVoice();
     await tester.pump();
     expect(env.svc.offlineModelDownloading, isTrue);
     expect(nativeMethods(env), contains('downloadOfflineAsrModel'));
-    expect(find.byKey(const Key('voice_offline_model_progress')), findsOneWidget);
+    expect(find.byKey(const Key('voice_notice_banner')), findsOneWidget);
+    expect(find.byKey(const Key('voice_notice_progress')), findsOneWidget);
+    expect(find.byKey(const Key('voice_notice_close')), findsOneWidget);
+    expect(find.byKey(const Key('voice_overlay_card')), findsNothing);
+    expect(find.byKey(const Key('voice_quick_liked')), findsNothing);
 
     final dlCall = env.calls.lastWhere((c) => c.method == 'downloadOfflineAsrModel');
     final dlArgs = dlCall.arguments as Map;
@@ -1194,7 +1208,10 @@ void main() {
         {'type': 'offlineModelProgress', 'progress': 0.42, 'stage': 'download'});
     await tester.pump();
     expect(env.svc.offlineModelProgress, closeTo(0.42, 0.001));
-    expect(find.byKey(const Key('voice_offline_model_progress_label')), findsOneWidget);
+    expect(find.textContaining('42%'), findsOneWidget);
+    final bar = tester.widget<LinearProgressIndicator>(
+        find.byKey(const Key('voice_notice_progress')));
+    expect(bar.value, closeTo(0.42, 0.001));
     expect(tester.takeException(), isNull);
 
     env.startStandbyResult = true;
@@ -1208,13 +1225,14 @@ void main() {
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 50));
 
+    // Started from a manual tap: the pending listen session starts and the
+    // notice disappears.
     expect(env.svc.offlineModelReady, isTrue);
     expect(env.svc.offlineModelDownloading, isFalse);
     expect(env.svc.standbyBlockedByError, isFalse);
-    expect(env.svc.showDownloadOfflineModel, isFalse);
-    expect(env.svc.showOpenSettings, isFalse);
-    expect(env.svc.phase, VoicePhase.standby);
-    expect(env.svc.isOverlayShowing, isFalse);
+    expect(find.byKey(const Key('voice_notice_banner')), findsNothing);
+    expect(env.svc.phase, VoicePhase.listening);
+    expect(nativeMethods(env), contains('beepThenListen'));
 
     await env.cleanUp(tester);
   });
@@ -1234,13 +1252,14 @@ void main() {
     expect(env.svc.offlineModelDownloading, isTrue);
     expect(env.svc.standbyBlockedByError, isTrue);
     expect(nativeMethods(env), contains('downloadOfflineAsrModel'));
-    expect(find.byKey(const Key('voice_offline_model_progress')), findsOneWidget);
+    expect(find.byKey(const Key('voice_notice_banner')), findsOneWidget);
+    expect(find.byKey(const Key('voice_notice_progress')), findsOneWidget);
 
     await env.svc.handleVoiceEvent({'type': 'offlineModelReady'});
     await tester.pump();
     expect(env.svc.phase, VoicePhase.listening);
     expect(env.svc.standbyBlockedByError, isFalse);
-    expect(env.svc.showDownloadOfflineModel, isFalse);
+    expect(find.byKey(const Key('voice_notice_banner')), findsNothing);
     expect(nativeMethods(env), contains('beepThenListen'));
 
     await env.cleanUp(tester);
@@ -1267,15 +1286,27 @@ void main() {
     });
     await tester.pump();
     expect(env.svc.offlineModelDownloading, isFalse);
-    expect(env.svc.replyText, contains('下载失败'));
-    expect(find.byKey(const Key('voice_download_offline_model')), findsOneWidget);
+    expect(env.svc.offlineModelError, contains('下载失败'));
+    expect(env.svc.phase, VoicePhase.idle);
+    expect(find.byKey(const Key('voice_notice_banner')), findsOneWidget);
+    expect(find.text('本地语音模型下载失败'), findsOneWidget);
+    expect(find.textContaining('请检查网络连接后重试'), findsOneWidget);
 
-    final btn = tester.widget<FilledButton>(
-        find.byKey(const Key('voice_download_offline_model')));
+    final btn = tester.widget<TextButton>(
+        find.byKey(const Key('voice_notice_action')));
     expect(btn.onPressed, isNotNull);
-    await tester.tap(find.byKey(const Key('voice_download_offline_model')));
+    expect(
+        find.descendant(
+            of: find.byKey(const Key('voice_notice_action')),
+            matching: find.text('重试')),
+        findsOneWidget);
+    await tester.tap(find.byKey(const Key('voice_notice_action')));
     await tester.pump();
     expect(env.svc.offlineModelDownloading, isTrue);
+    expect(
+        nativeMethods(env).where((m) => m == 'downloadOfflineAsrModel').length,
+        2);
+    expect(find.byKey(const Key('voice_notice_progress')), findsOneWidget);
 
     await env.cleanUp(tester);
   });
@@ -1307,7 +1338,7 @@ void main() {
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 50));
     expect(env.svc.standbyBlockedByError, isFalse);
-    expect(env.svc.showOpenSettings, isFalse);
+    expect(find.byKey(const Key('voice_notice_banner')), findsNothing);
     expect(env.svc.phase, VoicePhase.standby);
     expect(env.svc.isOverlayShowing, isFalse);
 
@@ -1322,7 +1353,7 @@ void main() {
     await env.cleanUp(tester);
   });
 
-  testWidgets('小屏 640x360 下本地模型提示卡与进度条双按钮无溢出', (tester) async {
+  testWidgets('小屏 640x360 下底部模型轻提示、进度条与重试按钮无溢出', (tester) async {
     tester.view.physicalSize = const Size(640, 360);
     tester.view.devicePixelRatio = 1;
     addTearDown(() {
@@ -1331,15 +1362,30 @@ void main() {
     });
 
     final env = await boot(tester);
-    await env.svc.handleVoiceEvent({'type': 'offlineModelRequired'});
+    env.speechAvailable = false;
+    env.offlineStatus = {
+      'supported': true,
+      'modelReady': false,
+      'downloading': false,
+      'progress': 0.0,
+    };
+    await env.svc.triggerManualVoice();
     await tester.pump();
-    expect(find.byKey(const Key('voice_download_offline_model')), findsOneWidget);
-    expect(find.byKey(const Key('voice_open_settings')), findsOneWidget);
+    expect(find.byKey(const Key('voice_notice_banner')), findsOneWidget);
+    expect(find.byKey(const Key('voice_notice_progress')), findsOneWidget);
 
     await env.svc.handleVoiceEvent(
         {'type': 'offlineModelProgress', 'progress': 0.3, 'stage': 'download'});
     await tester.pump();
-    expect(find.byKey(const Key('voice_offline_model_progress')), findsOneWidget);
+    expect(find.byKey(const Key('voice_notice_progress')), findsOneWidget);
+    expect(tester.takeException(), isNull);
+
+    await env.svc.handleVoiceEvent({
+      'type': 'offlineModelError',
+      'message': '本地语音模型下载失败，请检查网络连接后重试',
+    });
+    await tester.pump();
+    expect(find.byKey(const Key('voice_notice_action')), findsOneWidget);
     expect(tester.takeException(), isNull);
 
     await env.cleanUp(tester);

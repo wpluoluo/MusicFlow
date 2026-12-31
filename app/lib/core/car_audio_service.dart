@@ -4,6 +4,7 @@ import 'package:audio_service/audio_service.dart';
 import 'package:flutter/foundation.dart' show debugPrint;
 
 import 'player_controller.dart';
+import 'playback_phase.dart';
 import 'models.dart';
 
 /// Publishes what is playing to the operating system.
@@ -13,6 +14,11 @@ import 'models.dart';
 /// MediaSession that audio_service owns. Without a handler the car shows
 /// something like "Bluetooth audio" and nothing else, which is exactly what
 /// happened while the service was declared but never started.
+///
+/// The session is only kept alive while audio is running. When paused the
+/// handler publishes `idle`, which makes audio_service deactivate the
+/// MediaSession and drop the notification, so car/Bluetooth media keys belong
+/// to whatever the user is actually listening to instead of waking MusicFlow.
 class MusicFlowAudioHandler extends BaseAudioHandler with SeekHandler {
   MusicFlowAudioHandler(this.controller) {
     controller.addListener(_sync);
@@ -23,15 +29,13 @@ class MusicFlowAudioHandler extends BaseAudioHandler with SeekHandler {
 
   /// Last song pushed, so a position-only change does not rebuild the item.
   String? _lastKey;
-  bool? _lastPlaying;
 
   void _sync() {
     final song = controller.currentSong;
     if (song == null) {
-      playbackState.add(playbackState.value.copyWith(
-        processingState: AudioProcessingState.idle,
-        playing: false,
-      ));
+      _lastKey = null;
+      if (mediaItem.value != null) mediaItem.add(null);
+      _push(processingState: AudioProcessingState.idle, playing: false);
       return;
     }
 
@@ -41,22 +45,43 @@ class MusicFlowAudioHandler extends BaseAudioHandler with SeekHandler {
     }
 
     final playing = controller.audioRunning;
-    if (playing != _lastPlaying) {
-      _lastPlaying = playing;
+    // While a new track is resolving the previous one may still be audible;
+    // keeping the session in "ready" for that short window avoids tearing the
+    // media session down and back up between consecutive tracks.
+    final loading = controller.phase == PlaybackPhase.loading;
+
+    if (!playing && !loading) {
+      _push(processingState: AudioProcessingState.idle, playing: false);
+      return;
     }
-    final total = controller.player.duration ?? Duration.zero;
-    playbackState.add(playbackState.value.copyWith(
+
+    _push(
+      processingState: AudioProcessingState.ready,
+      playing: playing,
       controls: [
         MediaControl.skipToPrevious,
         if (playing) MediaControl.pause else MediaControl.play,
         MediaControl.skipToNext,
       ],
       systemActions: const {MediaAction.seek},
-      processingState: AudioProcessingState.ready,
+    );
+  }
+
+  void _push({
+    required AudioProcessingState processingState,
+    required bool playing,
+    List<MediaControl>? controls,
+    Set<MediaAction>? systemActions,
+  }) {
+    final total = controller.player.duration ?? Duration.zero;
+    playbackState.add(playbackState.value.copyWith(
+      controls: controls ?? const [],
+      systemActions: systemActions ?? const {},
+      processingState: processingState,
       playing: playing,
       updatePosition: controller.player.position,
       bufferedPosition: total,
-      speed: controller.player.speed,
+      speed: playing ? controller.player.speed : 0,
     ));
   }
 
@@ -72,24 +97,35 @@ class MusicFlowAudioHandler extends BaseAudioHandler with SeekHandler {
       );
 
   // Transport commands arrive from the car, headphones and lock screen.
+  // They are idempotent on purpose: "play" never pauses and "pause" never
+  // starts playback, whatever state the sender thinks we are in.
   @override
-  Future<void> play() => controller.toggle();
+  Future<void> play() => controller.play();
 
   @override
-  Future<void> pause() => controller.toggle();
+  Future<void> pause() => controller.pause();
 
   @override
-  Future<void> skipToNext() => controller.next();
+  Future<void> skipToNext() async {
+    if (controller.currentSong == null) return;
+    await controller.next();
+  }
 
   @override
-  Future<void> skipToPrevious() => controller.previous();
+  Future<void> skipToPrevious() async {
+    if (controller.currentSong == null) return;
+    await controller.previous();
+  }
 
   @override
-  Future<void> seek(Duration position) => controller.seek(position);
+  Future<void> seek(Duration position) async {
+    if (controller.currentSong == null) return;
+    await controller.seek(position);
+  }
 
   @override
   Future<void> stop() async {
-    await controller.player.pause();
+    await controller.pause();
     await super.stop();
   }
 
@@ -112,8 +148,8 @@ Future<MusicFlowAudioHandler?> startAudioService(
       config: const AudioServiceConfig(
         androidNotificationChannelId: 'com.musicflow.musicflow_app.audio',
         androidNotificationChannelName: 'MusicFlow',
-        // Keep the notification visible while paused: a car head unit uses it
-        // to keep the media source alive between tracks.
+        // The session only exists while audio is running; pausing leaves the
+        // foreground state so the notification goes away with it.
         androidNotificationOngoing: false,
         androidStopForegroundOnPause: true,
       ),

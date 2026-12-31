@@ -14,11 +14,9 @@ import android.content.pm.PackageManager
 import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
-import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
-import android.provider.Settings
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import io.flutter.plugin.common.MethodChannel
@@ -257,16 +255,18 @@ class BluetoothCarMonitor private constructor(private val appContext: Context) {
         }
     }
 
-    // ---- Background 10s open / fallback notification ----
+    // ---- Background 10s reminder notification ----
 
+    /**
+     * While the app is in the background only a notification is posted. It never
+     * starts the activity: yanking MusicFlow to the foreground would pull the
+     * user out of whatever they were doing (short video, navigation, radio).
+     */
     fun scheduleBackgroundCarOpen(deviceName: String) {
         cancelBackgroundCarOpen()
         val task = Runnable {
             backgroundOpenRunnable = null
-            val opened = tryLaunchActivity(deviceName)
-            if (!opened) {
-                showCarNotification(deviceName)
-            }
+            showCarNotification(deviceName)
         }
         backgroundOpenRunnable = task
         mainHandler.postDelayed(task, BACKGROUND_OPEN_DELAY_MS)
@@ -278,30 +278,6 @@ class BluetoothCarMonitor private constructor(private val appContext: Context) {
         try {
             (appContext.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager)?.cancel(NOTIF_ID)
         } catch (_: Exception) {
-        }
-    }
-
-    private fun canStartActivityFromBackground(): Boolean {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return true
-        return try {
-            Settings.canDrawOverlays(appContext)
-        } catch (_: Exception) {
-            false
-        }
-    }
-
-    private fun tryLaunchActivity(deviceName: String): Boolean {
-        if (!canStartActivityFromBackground()) return false
-        return try {
-            val intent = Intent(appContext, MainActivity::class.java).apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-                putExtra("open_car_mode", true)
-                putExtra("car_device_name", deviceName)
-            }
-            appContext.startActivity(intent)
-            true
-        } catch (_: Exception) {
-            false
         }
     }
 
@@ -328,26 +304,17 @@ class BluetoothCarMonitor private constructor(private val appContext: Context) {
             val tapFlags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             val tapPi = PendingIntent.getActivity(appContext, 0x4D51, tapIntent, tapFlags)
 
-            val permIntent = try {
-                Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                    Uri.parse("package:${appContext.packageName}"))
-            } catch (_: Exception) {
-                Intent(Settings.ACTION_SETTINGS)
-            }.apply { addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) }
-            val permPi = PendingIntent.getActivity(appContext, 0x4D52, permIntent, tapFlags)
-
             val notification = NotificationCompat.Builder(appContext, NOTIF_CHANNEL_ID)
                 .setSmallIcon(R.mipmap.ic_launcher)
                 .setContentTitle("已连接车机「$deviceName」")
-                .setContentText("点击进入 MusicFlow 车载模式（点权限可开启后台自动拉起）")
+                .setContentText("点击进入 MusicFlow 车载模式")
                 .setStyle(NotificationCompat.BigTextStyle().bigText(
-                    "点击进入 MusicFlow 车载模式；若希望 10 秒后自动拉起应用，请点下方「开启权限」允许后台弹出界面。"))
+                    "点击进入 MusicFlow 车载模式；不会自动弹出，也不会打断你正在使用的其他应用。"))
                 .setPriority(NotificationCompat.PRIORITY_HIGH)
                 .setCategory(NotificationCompat.CATEGORY_NAVIGATION)
                 .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
                 .setAutoCancel(true)
                 .setContentIntent(tapPi)
-                .addAction(0, "开启权限", permPi)
                 .build()
 
             try {

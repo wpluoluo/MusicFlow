@@ -1,11 +1,11 @@
 import 'package:flutter/material.dart';
 
-/// Centered large-type floating card shown while listening / executing / TTS.
+/// Floating card shown only while a voice session is actually active
+/// (listening / executing / speaking).
 ///
-/// Displays: live recognized text -> executing spinner -> big result text, plus
-/// four one-tap quick buttons that work without speech recognition at all.
-/// Tapping the card or outside it closes immediately (quick buttons win their
-/// own tap arena and never bubble to close before running).
+/// Displays live recognized text, a short reply, and four one-tap quick
+/// commands that work without speech recognition. Tapping outside the card or
+/// the close button ends the session immediately.
 class VoiceOverlayCard extends StatelessWidget {
   const VoiceOverlayCard({
     super.key,
@@ -20,11 +20,6 @@ class VoiceOverlayCard extends StatelessWidget {
     required this.onQuickNext,
     required this.onQuickPlayPause,
     required this.onQuickRoam,
-    this.onOpenSpeechSettings,
-    this.offlineModelDownloading = false,
-    this.offlineModelProgress = 0.0,
-    this.offlineModelStage = 'download',
-    this.onDownloadOfflineModel,
   });
 
   final String statusLabel;
@@ -38,16 +33,11 @@ class VoiceOverlayCard extends StatelessWidget {
   final VoidCallback onQuickNext;
   final VoidCallback onQuickPlayPause;
   final VoidCallback onQuickRoam;
-  final VoidCallback? onOpenSpeechSettings;
-  final bool offlineModelDownloading;
-  final double offlineModelProgress;
-  final String offlineModelStage;
-  final VoidCallback? onDownloadOfflineModel;
 
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
-    final maxH = MediaQuery.of(context).size.height * 0.88;
+    final maxH = MediaQuery.of(context).size.height * 0.86;
 
     return Positioned.fill(
       child: Material(
@@ -56,230 +46,206 @@ class VoiceOverlayCard extends StatelessWidget {
           behavior: HitTestBehavior.opaque,
           onTap: onClose,
           child: ColoredBox(
-            color: Colors.black.withValues(alpha: 0.42),
+            color: Colors.black.withValues(alpha: 0.32),
             child: SafeArea(
-              child: Center(
+              child: Align(
+                alignment: Alignment.bottomCenter,
                 child: Padding(
-                  padding: const EdgeInsets.all(18),
+                  padding: const EdgeInsets.fromLTRB(16, 16, 16, 20),
                   child: ConstrainedBox(
-                    constraints: BoxConstraints(maxWidth: 560, maxHeight: maxH),
+                    constraints: BoxConstraints(maxWidth: 520, maxHeight: maxH),
                     child: SingleChildScrollView(
                       child: GestureDetector(
                         onTap: onClose,
                         child: Container(
                           key: const Key('voice_overlay_card'),
-                          padding: const EdgeInsets.fromLTRB(22, 20, 18, 20),
+                          padding: const EdgeInsets.fromLTRB(16, 14, 10, 16),
                           decoration: BoxDecoration(
                             color: scheme.surface,
-                            borderRadius: BorderRadius.circular(26),
+                            borderRadius: BorderRadius.circular(24),
                             border: Border.all(
-                                color:
-                                    scheme.primary.withValues(alpha: 0.35)),
+                                color: scheme.outlineVariant
+                                    .withValues(alpha: 0.55)),
                             boxShadow: const [
                               BoxShadow(
-                                  color: Color(0x40000000),
-                                  blurRadius: 30,
-                                  offset: Offset(0, 12)),
+                                  color: Color(0x33000000),
+                                  blurRadius: 28,
+                                  offset: Offset(0, 10)),
                             ],
                           ),
                           child: Column(
                             mainAxisSize: MainAxisSize.min,
-                            crossAxisAlignment:
-                                CrossAxisAlignment.stretch,
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
                             children: [
                               Row(
                                 children: [
-                                  if (busy)
-                                    SizedBox(
-                                      width: 24,
-                                      height: 24,
-                                      child: CircularProgressIndicator(
-                                          strokeWidth: 2.8,
-                                          color: scheme.primary),
-                                    )
-                                  else
-                                    Icon(
-                                      listening
-                                          ? Icons.mic_rounded
-                                          : Icons.record_voice_over_rounded,
-                                      size: 28,
-                                      color: scheme.primary,
+                                  Container(
+                                    width: 32,
+                                    height: 32,
+                                    decoration: BoxDecoration(
+                                      color: scheme.primary
+                                          .withValues(alpha: 0.12),
+                                      borderRadius: BorderRadius.circular(11),
                                     ),
+                                    child: busy
+                                        ? Padding(
+                                            padding: const EdgeInsets.all(8),
+                                            child: CircularProgressIndicator(
+                                                strokeWidth: 2.2,
+                                                color: scheme.primary),
+                                          )
+                                        : Icon(
+                                            listening
+                                                ? Icons.mic_rounded
+                                                : Icons.graphic_eq_rounded,
+                                            size: 18,
+                                            color: scheme.primary,
+                                          ),
+                                  ),
                                   const SizedBox(width: 10),
                                   Expanded(
                                     child: Text(statusLabel,
                                         maxLines: 2,
                                         overflow: TextOverflow.ellipsis,
                                         style: TextStyle(
-                                            fontSize: 17,
-                                            fontWeight: FontWeight.w700,
-                                            color: scheme.onSurface)),
+                                            fontSize: 14,
+                                            height: 1.25,
+                                            fontWeight: FontWeight.w600,
+                                            color: scheme.onSurface
+                                                .withValues(alpha: 0.78))),
                                   ),
                                   IconButton(
                                     onPressed: onClose,
                                     tooltip: '关闭',
+                                    padding: const EdgeInsets.all(6),
+                                    constraints: const BoxConstraints(
+                                        minWidth: 32, minHeight: 32),
+                                    visualDensity: VisualDensity.compact,
                                     icon: Icon(Icons.close_rounded,
+                                        size: 18,
                                         color: scheme.onSurface
-                                            .withValues(alpha: 0.6)),
+                                            .withValues(alpha: 0.55)),
                                   ),
                                 ],
                               ),
-                              const SizedBox(height: 8),
-                              if (heardText.isNotEmpty)
-                                Padding(
-                                  padding: const EdgeInsets.only(bottom: 10),
-                                  child: Text(
-                                    heardText,
-                                    key: const Key('voice_heard_text'),
-                                    maxLines: 2,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: TextStyle(
-                                        fontSize: 22,
-                                        fontWeight: FontWeight.w600,
-                                        color: scheme.onSurface
-                                            .withValues(alpha: 0.82)),
-                                  ),
-                                ),
-                              if (replyText.isNotEmpty)
-                                Text(
-                                  replyText,
-                                  key: const Key('voice_reply_text'),
-                                  maxLines: 3,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: TextStyle(
-                                      fontSize: 26,
-                                      height: 1.25,
-                                      fontWeight: FontWeight.w800,
-                                      color: scheme.primary),
-                                )
-                              else if (heardText.isEmpty)
-                                Text(
-                                  listening
-                                      ? '请说出歌名或指令，例如「播放晴天」'
-                                      : '正在准备…',
-                                  style: TextStyle(
-                                      fontSize: 20,
-                                      height: 1.3,
-                                      color: scheme.onSurface
-                                          .withValues(alpha: 0.65)),
-                                ),
-                              if (offlineModelDownloading) ...[
-                                const SizedBox(height: 12),
-                                ClipRRect(
-                                  borderRadius: BorderRadius.circular(8),
-                                  child: LinearProgressIndicator(
-                                    key: const Key(
-                                        'voice_offline_model_progress'),
-                                    value: offlineModelProgress
-                                        .clamp(0.0, 1.0),
-                                    minHeight: 6,
-                                  ),
-                                ),
-                                const SizedBox(height: 6),
-                                Text(
-                                  offlineModelStage == 'extract'
-                                      ? '正在解压校验本地语音模型…'
-                                      : '正在下载本地语音模型… ${(offlineModelProgress.clamp(0.0, 1.0) * 100).round()}%',
-                                  key: const Key(
-                                      'voice_offline_model_progress_label'),
-                                  style: TextStyle(
-                                      fontSize: 13,
-                                      color: scheme.onSurface
-                                          .withValues(alpha: 0.65)),
-                                ),
-                              ],
-                              if (onDownloadOfflineModel != null ||
-                                  onOpenSpeechSettings != null) ...[
-                                const SizedBox(height: 12),
-                                Wrap(
-                                  spacing: 10,
-                                  runSpacing: 8,
+                              Padding(
+                                padding: const EdgeInsets.only(right: 6),
+                                child: Column(
+                                  crossAxisAlignment:
+                                      CrossAxisAlignment.stretch,
                                   children: [
-                                    if (onDownloadOfflineModel != null)
-                                      FilledButton.icon(
-                                        key: const Key(
-                                            'voice_download_offline_model'),
-                                        onPressed: offlineModelDownloading
-                                            ? null
-                                            : onDownloadOfflineModel,
-                                        icon: Icon(
-                                            offlineModelDownloading
-                                                ? Icons.downloading_rounded
-                                                : Icons.download_rounded,
-                                            size: 20),
-                                        label: Text(
-                                            offlineModelDownloading
-                                                ? '下载中'
-                                                : '下载本地语音模型（约 21 MB）',
-                                            style:
-                                                const TextStyle(fontSize: 15)),
+                                    if (heardText.isNotEmpty)
+                                      Padding(
+                                        padding: const EdgeInsets.only(top: 12),
+                                        child: Text(
+                                          heardText,
+                                          key: const Key('voice_heard_text'),
+                                          maxLines: 2,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: TextStyle(
+                                              fontSize: 18,
+                                              height: 1.3,
+                                              fontWeight: FontWeight.w600,
+                                              color: scheme.onSurface
+                                                  .withValues(alpha: 0.86)),
+                                        ),
                                       ),
-                                    if (onOpenSpeechSettings != null)
-                                      FilledButton.tonalIcon(
-                                        key: const Key('voice_open_settings'),
-                                        onPressed: onOpenSpeechSettings,
-                                        icon: const Icon(
-                                            Icons.settings_rounded,
-                                            size: 20),
-                                        label: const Text('去开启系统语音服务',
-                                            style: TextStyle(fontSize: 15)),
+                                    if (replyText.isNotEmpty)
+                                      Padding(
+                                        padding: const EdgeInsets.only(top: 10),
+                                        child: Text(
+                                          replyText,
+                                          key: const Key('voice_reply_text'),
+                                          maxLines: 4,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: TextStyle(
+                                              fontSize: 21,
+                                              height: 1.3,
+                                              fontWeight: FontWeight.w700,
+                                              color: scheme.primary),
+                                        ),
+                                      )
+                                    else if (heardText.isEmpty)
+                                      Padding(
+                                        padding: const EdgeInsets.only(top: 12),
+                                        child: Text(
+                                          listening
+                                              ? '请说出歌名或指令，例如「播放晴天」'
+                                              : '正在准备…',
+                                          style: TextStyle(
+                                              fontSize: 15,
+                                              height: 1.35,
+                                              color: scheme.onSurface
+                                                  .withValues(alpha: 0.62)),
+                                        ),
                                       ),
+                                    Padding(
+                                      padding: const EdgeInsets.only(top: 14),
+                                      child: Divider(
+                                          height: 1,
+                                          thickness: 1,
+                                          color: scheme.outlineVariant
+                                              .withValues(alpha: 0.42)),
+                                    ),
+                                    const SizedBox(height: 10),
+                                    Text('快捷指令',
+                                        style: TextStyle(
+                                            fontSize: 12,
+                                            fontWeight: FontWeight.w500,
+                                            color: scheme.onSurface
+                                                .withValues(alpha: 0.5))),
+                                    const SizedBox(height: 8),
+                                    Row(
+                                      children: [
+                                        Expanded(
+                                          child: _QuickBtn(
+                                            buttonKey:
+                                                const Key('voice_quick_liked'),
+                                            icon: Icons.favorite_rounded,
+                                            label: '播放我喜欢',
+                                            onTap: onQuickLiked,
+                                          ),
+                                        ),
+                                        const SizedBox(width: 8),
+                                        Expanded(
+                                          child: _QuickBtn(
+                                            buttonKey:
+                                                const Key('voice_quick_next'),
+                                            icon: Icons.skip_next_rounded,
+                                            label: '下一首',
+                                            onTap: onQuickNext,
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                    const SizedBox(height: 8),
+                                    Row(
+                                      children: [
+                                        Expanded(
+                                          child: _QuickBtn(
+                                            buttonKey: const Key(
+                                                'voice_quick_play_pause'),
+                                            icon: primaryPlayLabel == '暂停播放'
+                                                ? Icons.pause_rounded
+                                                : Icons.play_arrow_rounded,
+                                            label: primaryPlayLabel,
+                                            onTap: onQuickPlayPause,
+                                          ),
+                                        ),
+                                        const SizedBox(width: 8),
+                                        Expanded(
+                                          child: _QuickBtn(
+                                            buttonKey:
+                                                const Key('voice_quick_roam'),
+                                            icon: Icons.auto_awesome_rounded,
+                                            label: '随机漫游',
+                                            onTap: onQuickRoam,
+                                          ),
+                                        ),
+                                      ],
+                                    ),
                                   ],
                                 ),
-                              ],
-                              const SizedBox(height: 18),
-                              Text('快捷指令（不用开口）',
-                                  style: TextStyle(
-                                      fontSize: 13,
-                                      color: scheme.onSurface
-                                          .withValues(alpha: 0.55))),
-                              const SizedBox(height: 8),
-                              Row(
-                                children: [
-                                  Expanded(
-                                    child: _QuickBtn(
-                                      buttonKey: const Key('voice_quick_liked'),
-                                      icon: Icons.favorite_rounded,
-                                      label: '播放我喜欢',
-                                      onTap: onQuickLiked,
-                                    ),
-                                  ),
-                                  const SizedBox(width: 10),
-                                  Expanded(
-                                    child: _QuickBtn(
-                                      buttonKey: const Key('voice_quick_next'),
-                                      icon: Icons.skip_next_rounded,
-                                      label: '下一首',
-                                      onTap: onQuickNext,
-                                    ),
-                                  ),
-                                ],
-                              ),
-                              const SizedBox(height: 10),
-                              Row(
-                                children: [
-                                  Expanded(
-                                    child: _QuickBtn(
-                                      buttonKey:
-                                          const Key('voice_quick_play_pause'),
-                                      icon: primaryPlayLabel == '暂停播放'
-                                          ? Icons.pause_rounded
-                                          : Icons.play_arrow_rounded,
-                                      label: primaryPlayLabel,
-                                      onTap: onQuickPlayPause,
-                                    ),
-                                  ),
-                                  const SizedBox(width: 10),
-                                  Expanded(
-                                    child: _QuickBtn(
-                                      buttonKey:
-                                          const Key('voice_quick_roam'),
-                                      icon: Icons.auto_awesome_rounded,
-                                      label: '随机漫游',
-                                      onTap: onQuickRoam,
-                                    ),
-                                  ),
-                                ],
                               ),
                             ],
                           ),
@@ -314,24 +280,175 @@ class _QuickBtn extends StatelessWidget {
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
     return SizedBox(
-      height: 54,
-      child: FilledButton.tonalIcon(
+      height: 44,
+      child: OutlinedButton.icon(
         key: buttonKey,
         onPressed: onTap,
-        style: FilledButton.styleFrom(
-          padding: const EdgeInsets.symmetric(horizontal: 8),
-          shape: RoundedRectangleBorder(
-              borderRadius: BorderRadius.circular(16)),
+        style: OutlinedButton.styleFrom(
+          foregroundColor: scheme.onSurface,
+          backgroundColor: scheme.surfaceContainerHighest.withValues(alpha: 0.35),
+          side: BorderSide(
+              color: scheme.outlineVariant.withValues(alpha: 0.55)),
+          padding: const EdgeInsets.symmetric(horizontal: 10),
+          shape:
+              RoundedRectangleBorder(borderRadius: BorderRadius.circular(13)),
         ),
-        icon: Icon(icon, size: 20, color: scheme.primary),
+        icon: Icon(icon, size: 17, color: scheme.primary),
         label: FittedBox(
           fit: BoxFit.scaleDown,
           child: Text(label,
               maxLines: 1,
               style: TextStyle(
-                  fontSize: 16,
-                  fontWeight: FontWeight.w700,
+                  fontSize: 14,
+                  fontWeight: FontWeight.w600,
                   color: scheme.onSurface)),
+        ),
+      ),
+    );
+  }
+}
+
+/// Small bottom banner for non-blocking voice status: offline model download
+/// progress, download failure with retry, or a missing permission/settings
+/// hint. It never dims the page and does not block the rest of the UI.
+class VoiceNoticeBanner extends StatelessWidget {
+  const VoiceNoticeBanner({
+    super.key,
+    required this.title,
+    this.message = '',
+    this.showProgress = false,
+    this.progress,
+    this.actionLabel,
+    this.onAction,
+    required this.onClose,
+  });
+
+  final String title;
+  final String message;
+  final bool showProgress;
+  final double? progress;
+  final String? actionLabel;
+  final VoidCallback? onAction;
+  final VoidCallback onClose;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final p = progress?.clamp(0.0, 1.0);
+    return Positioned(
+      left: 0,
+      right: 0,
+      bottom: 0,
+      child: SafeArea(
+        top: false,
+        minimum: const EdgeInsets.fromLTRB(14, 0, 14, 88),
+        child: Center(
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 460),
+            child: Container(
+              key: const Key('voice_notice_banner'),
+              padding: const EdgeInsets.fromLTRB(14, 12, 6, 12),
+              decoration: BoxDecoration(
+                color: scheme.surface,
+                borderRadius: BorderRadius.circular(20),
+                border: Border.all(
+                    color: scheme.outlineVariant.withValues(alpha: 0.55)),
+                boxShadow: const [
+                  BoxShadow(
+                      color: Color(0x33000000),
+                      blurRadius: 24,
+                      offset: Offset(0, 8)),
+                ],
+              ),
+              child: Row(
+                children: [
+                  Container(
+                    width: 34,
+                    height: 34,
+                    decoration: BoxDecoration(
+                      color: scheme.primary.withValues(alpha: 0.12),
+                      borderRadius: BorderRadius.circular(11),
+                    ),
+                    child: Icon(
+                        showProgress
+                            ? Icons.download_rounded
+                            : Icons.info_outline_rounded,
+                        size: 18,
+                        color: scheme.primary),
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(title,
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                                fontSize: 14,
+                                height: 1.25,
+                                fontWeight: FontWeight.w600,
+                                color: scheme.onSurface)),
+                        if (message.isNotEmpty)
+                          Padding(
+                            padding: const EdgeInsets.only(top: 2),
+                            child: Text(message,
+                                maxLines: 3,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                    fontSize: 12.5,
+                                    height: 1.3,
+                                    color: scheme.onSurface
+                                        .withValues(alpha: 0.62))),
+                          ),
+                        if (showProgress)
+                          Padding(
+                            padding: const EdgeInsets.only(top: 8),
+                            child: ClipRRect(
+                              borderRadius: BorderRadius.circular(3),
+                              child: LinearProgressIndicator(
+                                key: const Key('voice_notice_progress'),
+                                value: p,
+                                minHeight: 4,
+                                backgroundColor:
+                                    scheme.primary.withValues(alpha: 0.12),
+                              ),
+                            ),
+                          ),
+                      ],
+                    ),
+                  ),
+                  if (actionLabel != null && onAction != null)
+                    TextButton(
+                      key: const Key('voice_notice_action'),
+                      onPressed: onAction,
+                      style: TextButton.styleFrom(
+                        minimumSize: const Size(0, 34),
+                        padding: const EdgeInsets.symmetric(horizontal: 10),
+                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                        visualDensity: VisualDensity.compact,
+                      ),
+                      child: Text(actionLabel!,
+                          style: const TextStyle(
+                              fontSize: 13, fontWeight: FontWeight.w600)),
+                    ),
+                  IconButton(
+                    key: const Key('voice_notice_close'),
+                    onPressed: onClose,
+                    tooltip: '关闭',
+                    padding: const EdgeInsets.all(5),
+                    constraints:
+                        const BoxConstraints(minWidth: 30, minHeight: 30),
+                    visualDensity: VisualDensity.compact,
+                    icon: Icon(Icons.close_rounded,
+                        size: 17,
+                        color: scheme.onSurface.withValues(alpha: 0.5)),
+                  ),
+                ],
+              ),
+            ),
+          ),
         ),
       ),
     );

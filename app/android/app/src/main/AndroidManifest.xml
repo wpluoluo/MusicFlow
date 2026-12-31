@@ -14,9 +14,6 @@
         android:usesPermissionFlags="neverForLocation"/>
     <uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30"/>
     <uses-permission android:name="android.permission.BLUETOOTH_ADMIN" android:maxSdkVersion="30"/>
-    <!-- Optional user-granted overlay permission used as background-launch
-         exemption for the 10s car-mode auto-open (falls back to notification). -->
-    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/>
     <!-- Voice assistant uses only the system SpeechRecognizer and TTS. -->
     <uses-permission android:name="android.permission.RECORD_AUDIO"/>
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
@@ -74,18 +71,23 @@
             android:stopWithTask="false"
             android:foregroundServiceType="microphone"/>
 
-        <!-- Background audio playback host. -->
+        <!-- Background audio playback host. Kept private: only this app may
+             bind or control it, so other apps cannot drive our playback. -->
         <service
             android:name="com.ryanheise.audioservice.AudioService"
             android:foregroundServiceType="mediaPlayback"
-            android:exported="true">
+            android:exported="false">
             <intent-filter>
                 <action android:name="android.media.browse.MediaBrowserService"/>
             </intent-filter>
         </service>
+        <!-- Internal only: serves the notification action buttons. Media keys
+             reach MusicFlow through the MediaSession while it is active, never
+             through an exported MEDIA_BUTTON receiver that could cold-start
+             playback on top of another app. -->
         <receiver
             android:name="com.ryanheise.audioservice.MediaButtonReceiver"
-            android:exported="true">
+            android:exported="false">
             <intent-filter>
                 <action android:name="android.intent.action.MEDIA_BUTTON"/>
             </intent-filter>

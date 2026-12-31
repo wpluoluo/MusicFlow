@@ -399,4 +399,46 @@ void main() {
 
     await cleanUp(tester, service);
   });
+
+  testWidgets('其他 App 正在出声时连车不自动续播，避免抢占短视频与别的音乐', (tester) async {
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(channel, (call) async {
+      if (call.method == 'consumeCarLaunchRequest') return false;
+      // Something else is audible right now (short video, radio, player).
+      if (call.method == 'canAutoPlayAudio') return false;
+      return true;
+    });
+    addTearDown(() {
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(channel, null);
+    });
+
+    final settings = SettingsStore();
+    await tester.pump();
+    settings.rememberCar('car-other', '通勤车');
+    settings.setCarAutoPlayOnConnect(true);
+    settings.setCarAutoPlaySource('resume');
+
+    final engine = _FakeEngine();
+    final pc = PlayerController(engine, player: _FakeAudioPlayer());
+    addTearDown(pc.dispose);
+    await pc.playQueue([_song('a', '稻香')], 0);
+    await pc.player.pause();
+    expect(pc.audioRunning, isFalse);
+
+    final service = CarBluetoothService.forTest(channel: channel);
+    var entered = 0;
+    service.openCarScreenOverride = () async => entered++;
+    await pumpHost(tester, service, settings: settings, player: pc);
+    service.attach(
+        settings: settings, library: LibraryStore(engine), player: pc);
+
+    await service.handleCarLaunchRequest();
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(entered, 1);
+    expect(pc.audioRunning, isFalse,
+        reason: 'other audio is playing: MusicFlow must stay silent');
+
+    await cleanUp(tester, service);
+  });
 }

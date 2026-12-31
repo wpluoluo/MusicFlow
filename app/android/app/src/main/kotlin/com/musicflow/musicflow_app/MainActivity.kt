@@ -10,6 +10,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageInstaller
 import android.content.pm.PackageManager
+import android.media.AudioManager
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
@@ -131,6 +132,12 @@ class MainActivity : AudioServiceActivity() {
                     val had = monitor.carLaunchPending
                     monitor.carLaunchPending = false
                     result.success(had)
+                }
+                // Whether MusicFlow may start playing on its own: false while
+                // any other app is audible (short video, radio, another player).
+                "canAutoPlayAudio" -> {
+                    val am = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+                    result.success(am?.isMusicActive != true)
                 }
                 "requestNotificationPermission" ->
                     requestNotificationPermission(result)

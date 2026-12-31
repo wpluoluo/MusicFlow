@@ -3,6 +3,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:audio_session/audio_session.dart';
 import 'package:flutter/foundation.dart';
 import 'package:just_audio/just_audio.dart';
 import 'package:media_kit/media_kit.dart';
@@ -68,6 +69,7 @@ class PlayerController extends ChangeNotifier {
       // made the guard in _advance() reject the very call it was protecting.
       Future<void>.microtask(_onTrackCompleted);
     }));
+    unawaited(_initAudioSession());
   }
 
   final math.Random _random = math.Random();
@@ -149,7 +151,88 @@ class PlayerController extends ChangeNotifier {
   late final AudioPlayer _player = _injected ??
       AudioPlayer(
         audioPipeline: AudioPipeline(androidAudioEffects: _androidEffects),
+        // Focus and interruptions are handled here: just_audio's defaults keep
+        // requesting focus without ever releasing it and restart playback when
+        // focus comes back, which made MusicFlow talk over other apps.
+        handleInterruptions: false,
+        handleAudioSessionActivation: false,
       );
+
+  AudioSession? _session;
+  StreamSubscription<AudioInterruptionEvent>? _interruptionSub;
+  StreamSubscription<void>? _noisySub;
+
+  bool get _supportsAudioSession =>
+      !kIsWeb && (Platform.isAndroid || Platform.isIOS || Platform.isMacOS);
+
+  /// Configures the audio session once and listens for system interruptions.
+  ///
+  /// Focus is requested only while audio is actually running and abandoned the
+  /// moment playback pauses, so a stopped MusicFlow never keeps other apps
+  /// (short videos, another player, car radio) interrupted or resumes by itself.
+  Future<void> _initAudioSession() async {
+    if (!_supportsAudioSession) return;
+    try {
+      final session = await AudioSession.instance;
+      await session.configure(const AudioSessionConfiguration.music());
+      if (_disposed) return;
+      _session = session;
+      _interruptionSub =
+          session.interruptionEventStream.listen(_onInterruptionEvent);
+      _noisySub = session.becomingNoisyEventStream.listen((_) {
+        unawaited(pause());
+      });
+    } catch (_) {
+      // No audio session on this build/platform: play without focus handling.
+    }
+  }
+
+  void _onInterruptionEvent(AudioInterruptionEvent event) {
+    // Only losing focus pauses us. Regaining it never restarts playback by
+    // itself: auto-resuming is what made MusicFlow start singing over whatever
+    // the user switched to once that app released focus.
+    if (!event.begin) return;
+    if (event.type == AudioInterruptionType.duck) return;
+    unawaited(_pauseForInterruption());
+  }
+
+  Future<void> _pauseForInterruption() async {
+    if (_disposed) return;
+    try {
+      if (_player.playing) await _player.pause();
+    } catch (_) {}
+    await _releaseAudioFocus();
+    if (!_disposed) _notify();
+  }
+
+  Future<void> _releaseAudioFocus() async {
+    final session = _session;
+    if (session == null) return;
+    try {
+      await session.setActive(false);
+    } catch (_) {}
+  }
+
+  /// Requests focus, then starts the platform player. Without a session
+  /// (desktop, tests) playback starts synchronously so state stays predictable.
+  void _startPlayback() {
+    if (_disposed) return;
+    final session = _session;
+    if (session == null) {
+      unawaited(_player.play());
+      return;
+    }
+    unawaited(() async {
+      var ok = true;
+      try {
+        ok = await session.setActive(true);
+      } catch (_) {
+        ok = true;
+      }
+      if (_disposed || !ok) return;
+      unawaited(_player.play());
+    }());
+  }
 
   List<AndroidAudioEffect> get _androidEffects =>
       defaultTargetPlatform == TargetPlatform.android ? [_androidEqualizer] : const [];
@@ -343,7 +426,7 @@ class PlayerController extends ChangeNotifier {
       _current = resolved;
       // New source: allow its completion to be handled once.
       _completedFor = null;
-      if (autoPlay) unawaited(_player.play());
+      if (autoPlay) _startPlayback();
       _schedulePersist();
       if (!song.isLocal) {
         unawaited(_loadBeats(song));
@@ -388,6 +471,7 @@ class PlayerController extends ChangeNotifier {
     } catch (_) {
       // Stopping a player that never loaded anything is not an error.
     }
+    await _releaseAudioFocus();
     await _beatSub?.cancel();
     _beatSub = null;
     _beatGrid = null;
@@ -430,20 +514,42 @@ class PlayerController extends ChangeNotifier {
     });
   }
 
-  Future<void> toggle() async {
-    if (_player.playing) {
-      await _player.pause();
-    } else if (_current == null) {
+  /// Starts or resumes playback. Idempotent: media buttons from a car or
+  /// headset must not toggle playback, so "play" while already playing is a
+  /// no-op and "play" with nothing queued does not invent a track.
+  Future<void> play() async {
+    if (_disposed) return;
+    if (_player.playing) return;
+    if (_current == null) {
       // A resolve is already in flight for this track; a second one would race
       // it and leave two loads interleaved.
       if (_resolving) return;
+      if (currentSong == null) return;
       await _loadCurrent(autoPlay: true);
-    } else {
-      // Deliberately not awaited: this future resolves when playback finishes, so
-      // awaiting it would hold the rebuild until the track ended.
-      unawaited(_player.play());
+      return;
     }
+    _startPlayback();
     _notify();
+  }
+
+  /// Pauses playback and gives up audio focus so other apps are unaffected.
+  Future<void> pause() async {
+    if (_disposed) return;
+    if (_player.playing) {
+      try {
+        await _player.pause();
+      } catch (_) {}
+    }
+    await _releaseAudioFocus();
+    if (!_disposed) _notify();
+  }
+
+  Future<void> toggle() async {
+    if (_player.playing) {
+      await pause();
+      return;
+    }
+    await play();
   }
 
   /// Guards against overlapping transitions.
@@ -521,7 +627,7 @@ class PlayerController extends ChangeNotifier {
   Future<void> _replayCurrent() async {
     await _player.seek(Duration.zero);
     _completedFor = null;
-    if (!_player.playing) unawaited(_player.play());
+    if (!_player.playing) _startPlayback();
     _notify();
   }
 
@@ -529,6 +635,7 @@ class PlayerController extends ChangeNotifier {
   /// complete instantly, which read as a broken button.
   Future<void> _stopAtStart() async {
     await _player.pause();
+    await _releaseAudioFocus();
     await _player.seek(Duration.zero);
     _completedFor = null;
     _notify();
@@ -697,6 +804,7 @@ class PlayerController extends ChangeNotifier {
     _beatGrid = null;
     pulse.value = 0;
     unawaited(_player.stop());
+    unawaited(_releaseAudioFocus());
     _schedulePersist();
     _notify();
   }
@@ -930,7 +1038,7 @@ class PlayerController extends ChangeNotifier {
       }
       await _loadCurrent(autoPlay: true);
     } else if (!_player.playing) {
-      unawaited(_player.play());
+      _startPlayback();
     }
     _notify();
   }
@@ -980,6 +1088,9 @@ class PlayerController extends ChangeNotifier {
     _disposed = true;
     _persistDebounce?.cancel();
     _positionPersistTimer?.cancel();
+    unawaited(_interruptionSub?.cancel() ?? Future<void>.value());
+    unawaited(_noisySub?.cancel() ?? Future<void>.value());
+    unawaited(_releaseAudioFocus());
     unawaited(_beatSub?.cancel() ?? Future<void>.value());
     pulse.dispose();
     for (final sub in _playerSubs) {

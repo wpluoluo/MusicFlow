@@ -20,8 +20,8 @@ import '../ui/screens/car_mode_screen.dart';
 /// - HFP/A2DP duplicate connect callbacks within 4 seconds are deduplicated.
 /// - Any touch or key outside the banner itself cancels the 10s countdown and
 ///   turns it into a passive manual prompt that never auto-enters.
-/// - In background, native schedules a 10s activity launch when permitted, or
-///   posts a high-priority notification with an `open_car_mode` intent.
+/// - In background, native only posts a high-priority notification with an
+///   `open_car_mode` intent after 10s; it never launches the activity itself.
 ///
 /// No Timer is created in the constructor; every timer/observer is cancelled in
 /// [resetForTest] or [disposeForTest].
@@ -179,9 +179,8 @@ class CarBluetoothService extends ChangeNotifier with WidgetsBindingObserver {
       unawaited(_safeInvoke('scheduleBackgroundCarOpen',
           {'deviceName': name, 'carId': carId ?? ''}));
     } else if (foreground && _backgroundPromptCarId != null) {
-      // Returning to foreground cancels the pending native 10s launch so it
-      // cannot later tryLaunchActivity or fire handleCarLaunchRequest on top of
-      // the user.
+      // Returning to foreground cancels the pending native reminder so it
+      // cannot fire handleCarLaunchRequest on top of the user later.
       final bgId = _backgroundPromptCarId!;
       _backgroundPromptCarId = null;
       unawaited(_safeInvoke('cancelBackgroundCarOpen'));
@@ -626,6 +625,10 @@ class CarBluetoothService extends ChangeNotifier with WidgetsBindingObserver {
     if (settings == null || player == null || library == null) return;
     if (!settings.carAutoPlayOnConnect) return;
     if (player.audioRunning) return; // never restart music already playing
+    // Another app is audible (short video, radio, another player): do not start
+    // music on top of it just because the car connected.
+    final canPlay = await _safeInvoke<bool>('canAutoPlayAudio');
+    if (canPlay == false) return;
     try {
       if (settings.carAutoPlaySource == 'liked' && library.liked.isNotEmpty) {
         await player.playQueue(library.liked, 0);
@@ -635,8 +638,8 @@ class CarBluetoothService extends ChangeNotifier with WidgetsBindingObserver {
     } catch (_) {}
   }
 
-  /// Called when the app is opened with `open_car_mode=true` (background timer
-  /// activity start, or user tapped the high-priority notification).
+  /// Called when the app is opened with `open_car_mode=true` (user tapped the
+  /// reminder notification).
   Future<void> handleCarLaunchRequest() async {
     if (_disposed) return;
     _dismissPrompt(callNativeCancel: true);

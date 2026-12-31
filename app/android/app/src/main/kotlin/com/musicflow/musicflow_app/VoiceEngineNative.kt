@@ -301,7 +301,9 @@ object VoiceEngineNative {
     private fun playBeepSound() {
         try {
             if (toneGenerator == null) {
-                toneGenerator = ToneGenerator(AudioManager.STREAM_MUSIC, 90)
+                // Notification stream, not media: the acknowledgement beep must
+                // not register as a media source or pause other apps' audio.
+                toneGenerator = ToneGenerator(AudioManager.STREAM_NOTIFICATION, 90)
             }
             toneGenerator?.startTone(ToneGenerator.TONE_PROP_ACK, 130)
         } catch (_: Exception) {
@@ -354,11 +356,18 @@ object VoiceEngineNative {
                     val params = Bundle().apply {
                         putInt(TextToSpeech.Engine.KEY_PARAM_STREAM, AudioManager.STREAM_MUSIC)
                     }
-                    t.setAudioAttributes(
-                        AudioAttributes.Builder()
-                            .setUsage(AudioAttributes.USAGE_MEDIA)
-                            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                            .build())
+                    // Assistant usage: spoken replies duck other audio briefly
+                    // instead of claiming the media focus and pausing the
+                    // video or music the user is listening to.
+                    val attrs = AudioAttributes.Builder()
+                        .setUsage(
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O)
+                                AudioAttributes.USAGE_ASSISTANT
+                            else
+                                AudioAttributes.USAGE_NOTIFICATION)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                        .build()
+                    t.setAudioAttributes(attrs)
                     val r = t.speak(text, TextToSpeech.QUEUE_FLUSH, params, id)
                     if (r == TextToSpeech.ERROR) {
                         finishTtsAndResume(id, cancelled = true)

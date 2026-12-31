@@ -5,6 +5,8 @@ import 'package:provider/provider.dart';
 import '../../core/engine_client.dart';
 import '../../core/library_store.dart';
 import '../../core/models.dart';
+import '../../core/player_controller.dart';
+import '../nav_actions.dart';
 
 /// Bottom sheet with the actions people expect on a track row: like, add to a
 /// playlist, download, and copy the title.
@@ -18,6 +20,7 @@ class SongActionSheet extends StatefulWidget {
 }
 
 class _SongActionSheetState extends State<SongActionSheet> {
+  ScaffoldMessengerState? _messenger;
   bool _busy = false;
   String? _status;
 
@@ -102,9 +105,9 @@ class _SongActionSheetState extends State<SongActionSheet> {
 
   /// Prompts for a name, creates the playlist and adds the track to it.
   Future<void> _createAndAdd() async {
-    final name = await promptPlaylistName(context);
-    if (name == null || name.trim().isEmpty) return;
     final store = context.read<LibraryStore>();
+    final name = await promptPlaylistName(context);
+    if (!mounted || name == null || name.trim().isEmpty) return;
     final created = await store.create(name.trim());
     final ok = await store.addSong(created.id, widget.song);
     if (!mounted) return;
@@ -113,8 +116,8 @@ class _SongActionSheetState extends State<SongActionSheet> {
   }
 
   void _toast(String message) {
-    if (!mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+    final m = _messenger ?? (mounted ? ScaffoldMessenger.of(context) : null);
+    m?.showSnackBar(SnackBar(
       content: Text(message),
       behavior: SnackBarBehavior.floating,
       margin: const EdgeInsets.fromLTRB(16, 0, 16, 96),
@@ -123,12 +126,25 @@ class _SongActionSheetState extends State<SongActionSheet> {
 
   @override
   Widget build(BuildContext context) {
+    _messenger = ScaffoldMessenger.of(context);
     final store = context.watch<LibraryStore>();
     final liked = store.isLiked(widget.song);
     final scheme = Theme.of(context).colorScheme;
 
+    PlayerController? player;
+    try {
+      player = context.watch<PlayerController>();
+    } catch (_) {
+      player = null;
+    }
+    final cur = player?.currentSong;
+    final isCurrent = cur != null && cur.sameTrack(widget.song);
+    final maxH = MediaQuery.sizeOf(context).height * 0.82;
     return SafeArea(
-      child: Column(
+      child: ConstrainedBox(
+        constraints: BoxConstraints(maxHeight: maxH),
+        child: SingleChildScrollView(
+          child: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
           const SizedBox(height: 10),
@@ -136,7 +152,7 @@ class _SongActionSheetState extends State<SongActionSheet> {
             width: 38,
             height: 4,
             decoration: BoxDecoration(
-              color: Colors.white.withValues(alpha: 0.2),
+              color: Theme.of(context).colorScheme.onSurface.withValues(alpha: 0.2),
               borderRadius: BorderRadius.circular(2),
             ),
           ),
@@ -157,7 +173,8 @@ class _SongActionSheetState extends State<SongActionSheet> {
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                           style: TextStyle(
-                              fontSize: 12.5, color: Colors.white.withValues(alpha: 0.5))),
+                              fontSize: 12.5,
+                              color: scheme.onSurface.withValues(alpha: 0.62))),
                     ],
                   ),
                 ),
@@ -179,6 +196,17 @@ class _SongActionSheetState extends State<SongActionSheet> {
               ),
             ),
           const SizedBox(height: 6),
+          if (isCurrent && player != null)
+            _row(
+              icon: player.audioRunning
+                  ? Icons.pause_rounded
+                  : Icons.play_arrow_rounded,
+              label: player.audioRunning ? '暂停播放' : '继续播放',
+              onTap: () {
+                Navigator.of(context).pop();
+                player!.toggle();
+              },
+            ),
           _row(
             icon: liked ? Icons.favorite_rounded : Icons.favorite_border_rounded,
             iconColor: liked ? const Color(0xFFE5484D) : null,
@@ -190,10 +218,54 @@ class _SongActionSheetState extends State<SongActionSheet> {
           ),
           _playlistExpander(scheme),
           _row(
-            icon: Icons.download_rounded,
-            label: '下载到本地',
-            onTap: _download,
+            icon: Icons.playlist_play_rounded,
+            label: '下一首播放',
+            onTap: () {
+              final player = context.read<PlayerController>();
+              Navigator.of(context).pop();
+              player.playNext(widget.song);
+              _toast('已加入优先插播，下一首播放');
+            },
           ),
+          _row(
+            icon: Icons.queue_rounded,
+            label: '添加到播放队列',
+            onTap: () {
+              final player = context.read<PlayerController>();
+              Navigator.of(context).pop();
+              player.appendToQueue(widget.song);
+              _toast('已添加到播放队列');
+            },
+          ),
+          if (widget.song.artist.trim().isNotEmpty && !widget.song.isLocal)
+            _row(
+              icon: Icons.person_outline_rounded,
+              label: '查看歌手',
+              onTap: () {
+                final host = Navigator.of(context).context;
+                Navigator.of(context).pop();
+                openArtistByName(host, widget.song.artist);
+              },
+            ),
+          if (widget.song.album.trim().isNotEmpty &&
+              !widget.song.isLocal &&
+              widget.song.album != '—')
+            _row(
+              icon: Icons.album_outlined,
+              label: '查看专辑',
+              onTap: () {
+                final host = Navigator.of(context).context;
+                Navigator.of(context).pop();
+                openAlbumByName(host,
+                    albumName: widget.song.album, artist: widget.song.artist);
+              },
+            ),
+          if (!widget.song.isLocal)
+            _row(
+              icon: Icons.download_rounded,
+              label: '下载到本地',
+              onTap: _download,
+            ),
           if (widget.onRemovedFromPlaylist != null)
             _row(
               icon: Icons.remove_circle_outline_rounded,
@@ -205,6 +277,8 @@ class _SongActionSheetState extends State<SongActionSheet> {
             ),
           const SizedBox(height: 10),
         ],
+          ),
+        ),
       ),
     );
   }
@@ -220,7 +294,7 @@ class _SongActionSheetState extends State<SongActionSheet> {
       dense: true,
       leading: Icon(icon,
           size: 22,
-          color: iconColor ?? Colors.white.withValues(alpha: 0.75)),
+          color: iconColor ?? Theme.of(context).colorScheme.onSurface.withValues(alpha: 0.78)),
       title: Text(label, style: const TextStyle(fontSize: 14.5)),
       trailing: trailing,
       onTap: onTap,

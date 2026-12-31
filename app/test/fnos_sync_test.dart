@@ -234,7 +234,7 @@ void main() {
     expect(engine.savedPass, 'good-pass');
   });
 
-  testWidgets('已登录可直接同步、开关自动同步、编辑与退出登录流程正确',
+  testWidgets('已登录自动同步且无手动按钮、开关自动同步、编辑与退出登录流程正确',
       (tester) async {
     final engine = _SyncFakeEngine(loggedIn: true)
       ..username = 'alice'
@@ -248,9 +248,12 @@ void main() {
     expect(find.textContaining('云同步 · alice'), findsOneWidget);
     expect(engine.runSyncCalls, 1);
 
-    await tester.tap(find.byKey(const Key('sync_now_button')));
+    expect(find.byKey(const Key('sync_now_button')), findsNothing);
+    expect(find.text('立即同步'), findsNothing);
+    expect(find.text('打开、退出与每 3 分钟自动同步'), findsOneWidget);
+    expect(find.text('自动同步已开启'), findsOneWidget);
     await _pumpSteps(tester, 16);
-    expect(engine.runSyncCalls, 2);
+    expect(engine.runSyncCalls, 1);
 
     // Auto-sync switch persists via saveSyncConfig.
     await tester.tap(find.byKey(const Key('sync_auto_switch')));

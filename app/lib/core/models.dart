@@ -107,6 +107,10 @@ class Song {
   /// Whether two rows are the same library item (same rule the engine and cloud
   /// sync use for adding, unliking and merging).
   bool sameTrack(Song other) => groupKey == other.groupKey;
+
+  /// Whether this row represents an offline file on this device rather than a
+  /// cloud catalogue entry.
+  bool get isLocal => source == 'local' || owner == 'local';
 }
 
 String _normalizeTrackKey(String s) {
@@ -430,5 +434,36 @@ class LocalTrack {
   String get sizeText {
     if (size >= 1048576) return '${(size / 1048576).toStringAsFixed(1)} MB';
     return '${(size / 1024).toStringAsFixed(0)} KB';
+  }
+
+  /// Converts a downloaded file into a playable local Song.
+  ///
+  /// Download names follow `artist - title.ext`; other names fall back to the
+  /// bare filename as title. [id] is the absolute file path, which the player
+  /// passes straight to the engine's loopback streaming endpoint.
+  Song toSong() {
+    final dot = filename.lastIndexOf('.');
+    var base = dot > 0 ? filename.substring(0, dot) : filename;
+    base = base.trim();
+    var artist = '';
+    var title = base;
+    final sep = base.indexOf(' - ');
+    if (sep > 0) {
+      artist = base.substring(0, sep).trim();
+      title = base.substring(sep + 3).trim();
+    }
+    if (title.isEmpty) title = base;
+    return Song(
+      id: path,
+      name: title,
+      artist: artist,
+      album: '本地下载',
+      duration: 0,
+      source: 'local',
+      cover: '',
+      bitrate: 0,
+      isVip: false,
+      owner: 'local',
+    );
   }
 }

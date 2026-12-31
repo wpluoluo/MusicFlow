@@ -31,6 +31,7 @@ class PlaylistDetailScreen extends StatefulWidget {
     this.localPlaylistId,
     this.localTracks,
     this.localKind,
+    this.scrollToCurrentOnStart = false,
   });
 
   final String? source;
@@ -47,6 +48,7 @@ class PlaylistDetailScreen extends StatefulWidget {
   /// [LibraryStore] rather than a one-off snapshot, so likes and play history
   /// stay identical across every entry point.
   final String? localKind;
+  final bool scrollToCurrentOnStart;
 
   @override
   State<PlaylistDetailScreen> createState() => _PlaylistDetailScreenState();
@@ -64,6 +66,11 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
 
   String _viewName = '';
   List<Song> _viewSongs = const [];
+  final TextEditingController _filterCtrl = TextEditingController();
+  final GlobalKey<TrackTableState> _tableKey = GlobalKey<TrackTableState>();
+  final ScrollController _tableScroll = ScrollController();
+  String _filter = '';
+  bool _didInitialLocate = false;
 
   bool get _isLiveLocalKind =>
       widget.localKind == 'liked' || widget.localKind == 'recent';
@@ -80,6 +87,11 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
       _store = context.read<LibraryStore>()..addListener(_onStoreChanged);
     } catch (_) {}
     if (_isLiveLocalKind) {
+      _loading = false;
+      return;
+    }
+    if (widget.localPlaylistId == null && widget.localTracks != null) {
+      _songs = List<Song>.of(widget.localTracks!);
       _loading = false;
       return;
     }
@@ -112,6 +124,12 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
       if (widget.localPlaylistId != null) _loadLocal();
     } else if (widget.localKind != oldWidget.localKind) {
       _loading = false;
+    } else if (widget.localPlaylistId == null &&
+        widget.localKind == null &&
+        widget.localTracks != oldWidget.localTracks &&
+        widget.localTracks != null) {
+      _songs = List<Song>.of(widget.localTracks!);
+      _loading = false;
     } else if (widget.source != oldWidget.source ||
         widget.id != oldWidget.id ||
         widget.isTopList != oldWidget.isTopList ||
@@ -123,9 +141,50 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
   @override
   void dispose() {
     _storeDebounce?.cancel();
+    _filterCtrl.dispose();
+    _tableScroll.dispose();
     _store?.removeListener(_onStoreChanged);
     super.dispose();
   }
+
+  void _locateCurrent({bool quiet = false}) {
+    final player = context.read<PlayerController>();
+    final cur = player.currentSong;
+    if (cur == null) return;
+    final inList = songsAll.any((s) => s.sameTrack(cur));
+    if (!inList) {
+      if (!quiet) {
+        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+          content: Text('当前播放的歌曲不在这个列表里'),
+          behavior: SnackBarBehavior.floating,
+        ));
+      }
+      return;
+    }
+    if (_filter.isNotEmpty) {
+      setState(() {
+        _filter = '';
+        _filterCtrl.clear();
+      });
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) {
+          _tableKey.currentState?.scrollToCurrentTrack(player, animate: false);
+        }
+      });
+    } else {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) {
+          _tableKey.currentState?.scrollToCurrentTrack(player);
+        }
+      });
+    }
+  }
+
+  List<Song> get songsAll => switch (widget.localKind) {
+        'liked' => context.read<LibraryStore>().liked,
+        'recent' => context.read<LibraryStore>().recent,
+        _ => _songs,
+      };
 
   void _onStoreChanged() {
     if (!mounted || widget.localPlaylistId == null) return;
@@ -271,11 +330,85 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
       _ => '这个歌单还没有歌曲',
     };
 
+    final q = _filter.trim().toLowerCase();
+    final visibleSongs = q.isEmpty
+        ? songs
+        : songs.where((s) {
+            return s.name.toLowerCase().contains(q) ||
+                s.artist.toLowerCase().contains(q);
+          }).toList();
+
+    if (widget.scrollToCurrentOnStart && !_didInitialLocate && songs.isNotEmpty) {
+      _didInitialLocate = true;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _locateCurrent(quiet: true);
+      });
+    }
+
     final body = Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         _hero(context, scheme, wide, player, songs, title),
-        const SizedBox(height: 6),
+        if (!_loading && songs.isNotEmpty)
+          Padding(
+            padding: EdgeInsets.fromLTRB(wide ? 28 : 16, 0, 16, 8),
+            child: Row(
+              children: [
+                Expanded(
+                  child: SizedBox(
+                    height: 38,
+                    child: TextField(
+                      controller: _filterCtrl,
+                      onChanged: (v) => setState(() => _filter = v),
+                      style: const TextStyle(fontSize: 13),
+                      decoration: InputDecoration(
+                        isDense: true,
+                        hintText: '页内筛选：歌名或歌手',
+                        prefixIcon: const Icon(Icons.search_rounded, size: 18),
+                        suffixIcon: _filter.isEmpty
+                            ? null
+                            : IconButton(
+                                icon: const Icon(Icons.close_rounded, size: 16),
+                                onPressed: () => setState(() {
+                                  _filter = '';
+                                  _filterCtrl.clear();
+                                }),
+                              ),
+                        filled: true,
+                        fillColor: scheme.onSurface.withValues(alpha: 0.05),
+                        border: OutlineInputBorder(
+                          borderRadius: BorderRadius.circular(19),
+                          borderSide: BorderSide(
+                            color: scheme.onSurface.withValues(alpha: 0.08),
+                          ),
+                        ),
+                        enabledBorder: OutlineInputBorder(
+                          borderRadius: BorderRadius.circular(19),
+                          borderSide: BorderSide(
+                            color: scheme.onSurface.withValues(alpha: 0.08),
+                          ),
+                        ),
+                        contentPadding: const EdgeInsets.symmetric(vertical: 8),
+                      ),
+                    ),
+                  ),
+                ),
+                IconButton(
+                  tooltip: '定位正在播放',
+                  onPressed: () => _locateCurrent(),
+                  icon: const Icon(Icons.my_location_rounded, size: 20),
+                ),
+              ],
+            ),
+          ),
+        if (!_loading && q.isNotEmpty)
+          Padding(
+            padding: EdgeInsets.fromLTRB(wide ? 28 : 16, 0, 20, 4),
+            child: Text('匹配 ${visibleSongs.length} / ${songs.length} 首',
+                style: TextStyle(
+                    fontSize: 11.5,
+                    color: scheme.onSurface.withValues(alpha: 0.5))),
+          ),
         if (_loading)
           const Expanded(child: Center(child: CircularProgressIndicator()))
         else if (_error != null)
@@ -303,14 +436,14 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
               ),
             ),
           )
+        else if (visibleSongs.isEmpty)
+          const Expanded(child: Center(child: Text('没有匹配筛选条件的歌曲')))
         else
           Expanded(
-            child: SingleChildScrollView(
-              padding: EdgeInsets.only(
-                bottom: 20 + MediaQuery.paddingOf(context).bottom,
-              ),
-              child: TrackTable(
-                songs: songs,
+            child: TrackTable(
+                key: _tableKey,
+                scrollController: _tableScroll,
+                songs: visibleSongs,
                 onRemove: widget.localPlaylistId == null
                     ? null
                     : (song) async {
@@ -322,14 +455,25 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
                         if (!mounted) return;
                         await _loadLocal(showSpinner: false);
                       },
-              ),
             ),
           ),
       ],
     );
 
     if (widget.embedded) return body;
-    return Scaffold(body: SafeArea(child: body));
+    return Scaffold(
+      appBar: AppBar(
+        title: Text(title, maxLines: 1, overflow: TextOverflow.ellipsis),
+        actions: [
+          IconButton(
+            tooltip: '定位正在播放',
+            icon: const Icon(Icons.my_location_rounded, size: 20),
+            onPressed: () => _locateCurrent(),
+          ),
+        ],
+      ),
+      body: SafeArea(top: false, child: body),
+    );
   }
 
   Widget _hero(
@@ -416,7 +560,9 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
                   ),
                 ),
                 const SizedBox(height: 16),
-                Row(
+                Wrap(
+                  spacing: 10,
+                  runSpacing: 8,
                   children: [
                     FilledButton.icon(
                       onPressed: songs.isEmpty
@@ -432,12 +578,10 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
                         ),
                       ),
                     ),
-                    const SizedBox(width: 10),
                     _circleBtn(Icons.shuffle_rounded, scheme, () {
                       final shuffled = List<Song>.of(songs)..shuffle();
                       player.playQueue(shuffled, 0);
                     }),
-                    const SizedBox(width: 8),
                     Builder(
                       builder: (btnCtx) => _circleBtn(
                         Icons.more_horiz_rounded,
@@ -503,7 +647,11 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
         player.playQueue(shuffled, 0);
       case 'next':
         if (songs.isEmpty) return;
-        player.playNext(songs.first);
+        player.playNextList(songs);
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+          content: Text('已加入优先插播（共 ${songs.length} 首）'),
+          behavior: SnackBarBehavior.floating,
+        ));
       case 'queue':
         if (songs.isEmpty) return;
         for (final s in songs) {

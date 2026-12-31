@@ -6,6 +6,8 @@ import 'package:just_audio/just_audio.dart';
 import 'package:provider/provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'package:musicflow_app/core/car_bluetooth_service.dart';
+import 'package:musicflow_app/core/car_voice_bridge.dart';
 import 'package:musicflow_app/core/engine_client.dart';
 import 'package:musicflow_app/core/library_store.dart';
 import 'package:musicflow_app/core/models.dart';
@@ -409,7 +411,7 @@ void main() {
 
       expect(find.text('加歌单'), findsOneWidget, reason: '$size missing 加歌单');
       expect(find.text('下载'), findsOneWidget, reason: '$size missing 下载');
-      expect(find.text('漫游 / 歌单'), findsOneWidget,
+      expect(find.text('选歌/歌单'), findsOneWidget,
           reason: '$size missing source entry');
 
       for (final label in ['喜欢', '加歌单', '下载']) {
@@ -426,6 +428,216 @@ void main() {
       expect(tester.takeException(), isNull,
           reason: 'layout overflow at $size');
     }
+
+    await _teardown(tester);
+  });
+  testWidgets('选曲大卡弹窗支持选曲播放与一键快捷新建歌单不弹键盘', (tester) async {
+    final (pc, store, engine) = await _boot(tester);
+    addTearDown(pc.dispose);
+    addTearDown(() => tester.view.reset());
+
+    final s1 = _song();
+    final s2 = Song(
+      id: 's2', name: '歌二', artist: '周杰伦', album: '范特西',
+      duration: 200, source: 'netease', cover: '', bitrate: 0, isVip: false,
+    );
+    final s3 = Song(
+      id: 's3', name: '歌三', artist: '林俊杰', album: '江南',
+      duration: 210, source: 'netease', cover: '', bitrate: 0, isVip: false,
+    );
+    engine.playlists[0]['tracks'] = [s1.toJson(), s2.toJson(), s3.toJson()];
+    engine.playlists[0]['count'] = 3;
+    await store.refresh(silent: true);
+    store.playlistTracksCache['pl-1'] = [s1, s2, s3];
+
+    await tester.tap(find.text('选歌/歌单'));
+    await _pumpFrames(tester);
+    expect(find.text('选择播放内容'), findsOneWidget);
+    expect(find.text('新建歌单'), findsOneWidget);
+    expect(find.text('自定义名称…'), findsOneWidget);
+    expect(find.text('继续上次'), findsOneWidget);
+    expect(find.text('我喜欢'), findsOneWidget);
+    expect(find.text('最近播放'), findsOneWidget);
+    expect(find.text('漫游'), findsOneWidget);
+
+    await tester.tap(find.text('选曲').first);
+    await _pumpFrames(tester);
+    expect(find.text('返回歌单'), findsOneWidget);
+    expect(find.textContaining('歌三'), findsOneWidget);
+
+    await tester.tap(find.textContaining('歌三'));
+    await _pumpFrames(tester);
+    expect(pc.currentSong?.name, '歌三');
+    expect(pc.currentIndex, 2);
+    expect(find.text('选择播放内容'), findsNothing);
+
+    await tester.tap(find.text('选歌/歌单'));
+    await _pumpFrames(tester);
+    await tester.tap(find.byKey(const Key('car_quick_create_playlist')));
+    await _pumpFrames(tester, 24);
+
+    expect(engine.createdNames, contains('车载歌单'));
+    expect(engine.addedTo, contains('pl-new-2:s3'));
+    expect(find.byType(TextField), findsNothing,
+        reason: 'quick create must not pop keyboard');
+    expect(find.text('已创建「车载歌单」并加入当前歌曲'), findsOneWidget);
+
+    await tester.tap(find.text('关闭'));
+    await _pumpFrames(tester);
+    expect(find.text('选择播放内容'), findsNothing);
+    expect(tester.takeException(), isNull);
+
+    await _teardown(tester);
+  });
+
+  testWidgets('歌词固定双行高度不跳动、麦开关一键切换与语音按钮回调', (tester) async {
+    CarVoiceBridge.resetForTest();
+    addTearDown(CarVoiceBridge.resetForTest);
+    final (pc, _, _) = await _boot(tester);
+    addTearDown(pc.dispose);
+    addTearDown(() => tester.view.reset());
+
+    final box = find.byKey(const Key('car_lyrics_box'));
+    expect(box, findsOneWidget);
+    expect(tester.getSize(box).height, 62.0);
+
+    await tester.tap(find.byKey(const Key('car_lyric_toggle')));
+    await _pumpFrames(tester, 4);
+    expect(find.text('歌词已隐藏'), findsOneWidget);
+    expect(tester.getSize(box).height, 62.0);
+
+    await tester.tap(find.byKey(const Key('car_lyric_toggle')));
+    await _pumpFrames(tester, 4);
+    expect(find.text('歌词已隐藏'), findsNothing);
+    expect(tester.getSize(box).height, 62.0);
+
+    await tester.tap(find.byKey(const Key('car_mic_toggle')));
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(CarVoiceBridge.micEnabled.value, isFalse);
+    expect(find.byIcon(Icons.mic_off_rounded), findsOneWidget);
+
+    await tester.tap(find.byKey(const Key('car_mic_toggle')));
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(CarVoiceBridge.micEnabled.value, isTrue);
+
+    var taps = 0;
+    CarVoiceBridge.onVoiceTap = () async => taps++;
+    await tester.tap(find.byKey(const Key('car_voice_button')));
+    await _pumpFrames(tester, 4);
+    expect(taps, 1);
+
+    CarVoiceBridge.onVoiceTap = null;
+    await tester.tap(find.byKey(const Key('car_voice_button')));
+    await _pumpFrames(tester, 4);
+    expect(find.text('语音助手正在初始化或未开启'), findsOneWidget);
+
+    await _teardown(tester);
+  });
+
+  testWidgets('空态展示三大按钮与返回且文案唯一', (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    tester.view.physicalSize = const Size(844, 390);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(() => tester.view.reset());
+
+    final engine = _FakeEngine();
+    final pc = PlayerController(engine, player: _FakeAudioPlayer());
+    addTearDown(pc.dispose);
+    final store = LibraryStore(engine);
+
+    await tester.pumpWidget(
+      MultiProvider(
+        providers: [
+          Provider<EngineClient>.value(value: engine),
+          ChangeNotifierProvider<LibraryStore>.value(value: store),
+          ChangeNotifierProvider<PlayerController>.value(value: pc),
+          ChangeNotifierProvider<SettingsStore>(
+              create: (_) => SettingsStore()),
+        ],
+        child: const MaterialApp(home: CarModeScreen()),
+      ),
+    );
+    await _pumpFrames(tester);
+
+    expect(find.text('没有正在播放的歌曲'), findsOneWidget);
+    expect(find.text('继续上次播放'), findsOneWidget);
+    expect(find.text('播放我喜欢的'), findsOneWidget);
+    expect(find.text('开始漫游'), findsOneWidget);
+    expect(find.text('返回'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+
+    await _teardown(tester);
+  });
+
+  testWidgets('车机断连防抖弹大提示：留在车载或自动退出均不停止音乐', (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    tester.view.physicalSize = const Size(844, 390);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(() => tester.view.reset());
+    addTearDown(() => CarBluetoothService.instance.resetForTest());
+
+    final engine = _FakeEngine();
+    final pc = PlayerController(engine, player: _FakeAudioPlayer());
+    addTearDown(pc.dispose);
+    await pc.playQueue([_song()], 0);
+    final store = LibraryStore(engine);
+    final settings = SettingsStore();
+    settings.rememberCar('car-x', '我的车');
+    CarBluetoothService.instance.attach(
+        settings: settings, library: store, player: pc);
+
+    await tester.pumpWidget(
+      MultiProvider(
+        providers: [
+          Provider<EngineClient>.value(value: engine),
+          ChangeNotifierProvider<LibraryStore>.value(value: store),
+          ChangeNotifierProvider<PlayerController>.value(value: pc),
+          ChangeNotifierProvider<SettingsStore>.value(value: settings),
+        ],
+        child: MaterialApp(
+          home: Builder(
+            builder: (ctx) => Scaffold(
+              body: Center(
+                child: ElevatedButton(
+                  onPressed: () => Navigator.of(ctx).push(
+                      MaterialPageRoute(builder: (_) => const CarModeScreen())),
+                  child: const Text('进入车载'),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.tap(find.text('进入车载'));
+    await _pumpFrames(tester);
+    expect(find.text('选歌/歌单'), findsOneWidget);
+
+    CarBluetoothService.instance.handleBluetoothEvent(
+        type: 'disconnected', id: 'car-x', name: '我的车');
+    await tester.pump(const Duration(seconds: 1));
+    expect(find.text('车机蓝牙已断开'), findsNothing,
+        reason: 'debounce window prevents blip prompts');
+    await tester.pump(const Duration(milliseconds: 1700));
+    await _pumpFrames(tester, 8);
+    expect(find.text('车机蓝牙已断开'), findsOneWidget);
+    expect(find.text('退出车载（音乐继续播）'), findsOneWidget);
+    expect(find.text('留在车载界面'), findsOneWidget);
+
+    await tester.tap(find.text('留在车载界面'));
+    await _pumpFrames(tester);
+    expect(find.text('车机蓝牙已断开'), findsNothing);
+    expect(find.text('选歌/歌单'), findsOneWidget);
+    expect(pc.audioRunning, isTrue);
+
+    settings.setCarAutoExitOnDisconnect(true);
+    CarBluetoothService.instance.handleBluetoothEvent(
+        type: 'disconnected', id: 'car-x', name: '我的车');
+    await tester.pump(const Duration(milliseconds: 2700));
+    await _pumpFrames(tester);
+    expect(find.text('进入车载'), findsOneWidget,
+        reason: 'auto-exit pops car screen route');
+    expect(pc.audioRunning, isTrue, reason: 'exiting never stops music');
 
     await _teardown(tester);
   });

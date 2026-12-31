@@ -1,8 +1,14 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
+import '../../core/cloud_sync_coordinator.dart';
+import '../../core/desktop_nav.dart';
 import '../../core/engine_client.dart';
 import '../../core/library_store.dart';
+import '../responsive.dart';
+import '../screens/cloud_sync_detail_screen.dart';
 
 /// Per-app-launch guards shared by the startup sync/login coordinator and the
 /// Settings card so opening Settings never stacks a second login dialog or a
@@ -17,6 +23,7 @@ class CloudSyncSession {
   static void resetForTest() {
     loginPromptedThisLaunch = false;
     startupSyncAttempted = false;
+    CloudSyncCoordinator.instance.resetForTest();
   }
 }
 
@@ -32,13 +39,23 @@ Future<bool?> showCloudSyncLoginDialog(BuildContext context,
   );
 }
 
-/// Playlist & liked-song sync via the user's own fnOS NAS WebDAV.
+/// Shared edit dialog for both the settings summary card and the detail page.
+Future<bool?> showSyncEditDialog(BuildContext context, Map<String, dynamic> cfg) {
+  return showDialog<bool>(
+    context: context,
+    builder: (_) => _FnosEditDialog(
+      initialUsername: (cfg['username'] ?? '').toString(),
+      initialUrl: (cfg['url'] ?? '').toString(),
+      initialFolder: (cfg['folder'] ?? 'MusicFlow').toString(),
+    ),
+  );
+}
+
+/// Compact cloud-sync summary card used in Settings.
 ///
-/// Credentials persist in the engine's local `sync-config.json` (0600) and can
-/// be edited here at any time. The login dialog asks only for account and
-/// password; the server address lives in the engine's saved settings (defaulting
-/// to the built-in NAS address) and is editable in the edit dialog's advanced
-/// section after login.
+/// Shows live status icon/colour, account, playlist/liked counts and exact last
+/// sync time, plus auto-sync switch, edit and logout. Tapping the
+/// card body opens the dedicated [CloudSyncDetailScreen].
 class FnosSyncSection extends StatefulWidget {
   const FnosSyncSection({super.key});
 
@@ -53,14 +70,39 @@ class _FnosSyncSectionState extends State<FnosSyncSection> {
   bool _loginDialogOpen = false;
   bool _autoPrompted = false;
   bool _autoRanOnce = false;
+  final CloudSyncCoordinator _coord = CloudSyncCoordinator.instance;
+  int _lastCoordVersion = 0;
+
+  bool get _isBusy => _busy || _coord.autoRunning;
 
   @override
   void initState() {
     super.initState();
+    _lastCoordVersion = _coord.resultVersion;
+    _coord.addListener(_onCoordChange);
     _load();
   }
 
-  bool get _loggedIn => _cfg?['loggedIn'] == true;
+  @override
+  void dispose() {
+    _coord.removeListener(_onCoordChange);
+    super.dispose();
+  }
+
+  void _onCoordChange() {
+    if (!mounted) return;
+    final changed = _coord.resultVersion != _lastCoordVersion;
+    if (changed) _lastCoordVersion = _coord.resultVersion;
+    setState(() {});
+    if (changed && _cfg?['loggedIn'] == true) {
+      unawaited(_reloadQuietly());
+    }
+  }
+
+  Future<void> _runOpenSync() async {
+    await _coord.syncOnOpen();
+    await _reloadQuietly();
+  }
 
   Future<void> _load() async {
     final engine = context.read<EngineClient>();
@@ -71,13 +113,12 @@ class _FnosSyncSectionState extends State<FnosSyncSection> {
         _cfg = cfg;
         _loadFailed = false;
       });
+      _coord.attach(engine: engine, library: _libraryOrNull());
       if (cfg['loggedIn'] != true) {
-        // First time opening settings without a saved account: prompt once,
-        // unless the app-launch prompt already ran this session.
         if (!_autoPrompted && !CloudSyncSession.loginPromptedThisLaunch) {
           _autoPrompted = true;
           WidgetsBinding.instance.addPostFrameCallback((_) {
-            if (mounted && !_loggedIn && !_loginDialogOpen) {
+            if (mounted && _cfg?['loggedIn'] != true && !_loginDialogOpen) {
               _openLoginDialog();
             }
           });
@@ -86,9 +127,7 @@ class _FnosSyncSectionState extends State<FnosSyncSection> {
         _autoRanOnce = true;
         if (!CloudSyncSession.startupSyncAttempted) {
           CloudSyncSession.startupSyncAttempted = true;
-          Future.microtask(() {
-            if (mounted) _runSync(silent: true);
-          });
+          unawaited(_runOpenSync());
         }
       }
     } catch (_) {
@@ -123,9 +162,24 @@ class _FnosSyncSectionState extends State<FnosSyncSection> {
     final ok = await showCloudSyncLoginDialog(context);
     _loginDialogOpen = false;
     if (ok == true && mounted) {
+      CloudSyncSession.startupSyncAttempted = true;
+      _coord.markOpenSyncDone();
       await _reloadQuietly();
       if (mounted) await _runSync();
     }
+  }
+
+  void _openDetail() {
+    if (!mounted) return;
+    if (isDesktopLayout(context)) {
+      try {
+        context.read<DesktopNav>().open(
+            const PaneEntry(kind: PaneKind.cloudSync, title: '云同步'));
+        return;
+      } catch (_) {}
+    }
+    Navigator.of(context).push(
+        MaterialPageRoute(builder: (_) => const CloudSyncDetailScreen()));
   }
 
   Future<void> _reloadQuietly() async {
@@ -142,6 +196,7 @@ class _FnosSyncSectionState extends State<FnosSyncSection> {
     setState(() => _busy = true);
     try {
       final r = await engine.runSync();
+      _coord.noteExternalSyncCompleted();
       Map<String, dynamic>? fresh;
       try {
         fresh = await engine.syncConfig();
@@ -149,14 +204,14 @@ class _FnosSyncSectionState extends State<FnosSyncSection> {
       if (!mounted) return;
       setState(() {
         if (fresh != null) {
-          _cfg = fresh;
+          _cfg = {...fresh, ...r};
         } else if (_cfg != null) {
           _cfg = <String, dynamic>{..._cfg!, ...r};
         }
       });
       if (r['ok'] == true) {
         try {
-          await libStore?.refresh();
+          await libStore?.refresh(silent: true);
         } catch (_) {}
         if (!mounted || silent) return;
         final msg = (r['message'] as String?) ?? '同步完成';
@@ -165,7 +220,7 @@ class _FnosSyncSectionState extends State<FnosSyncSection> {
         _toast((r['error'] as String?) ?? '同步失败，请重试');
       }
     } catch (e) {
-      if (!silent) _toast('同步失败：$e');
+      if (!silent) _toast('同步失败，请稍后重试');
     } finally {
       if (mounted) setState(() => _busy = false);
     }
@@ -177,12 +232,12 @@ class _FnosSyncSectionState extends State<FnosSyncSection> {
       final r = await context.read<EngineClient>().saveSyncConfig(autoSync: v);
       if (!mounted) return;
       if (r['ok'] == true) {
-        setState(() => _cfg = r);
+        setState(() => _cfg = {...?_cfg, ...r});
       } else {
         _toast((r['error'] as String?) ?? '设置失败');
       }
     } catch (e) {
-      _toast('设置失败：$e');
+      _toast('设置失败，请稍后重试');
     } finally {
       if (mounted) setState(() => _busy = false);
     }
@@ -191,14 +246,7 @@ class _FnosSyncSectionState extends State<FnosSyncSection> {
   Future<void> _openEditDialog() async {
     final cfg = _cfg;
     if (cfg == null || _busy) return;
-    final saved = await showDialog<bool>(
-      context: context,
-      builder: (_) => _FnosEditDialog(
-        initialUsername: (cfg['username'] ?? '').toString(),
-        initialUrl: (cfg['url'] ?? '').toString(),
-        initialFolder: (cfg['folder'] ?? 'MusicFlow').toString(),
-      ),
-    );
+    final saved = await showSyncEditDialog(context, cfg);
     if (saved == true && mounted) {
       await _reloadQuietly();
       if (mounted) _toast('同步设置已保存');
@@ -240,7 +288,7 @@ class _FnosSyncSectionState extends State<FnosSyncSection> {
         _toast((r['error'] as String?) ?? '退出登录失败');
       }
     } catch (e) {
-      _toast('退出登录失败：$e');
+      _toast('退出登录失败，请重试');
     } finally {
       if (mounted) setState(() => _busy = false);
     }
@@ -250,17 +298,37 @@ class _FnosSyncSectionState extends State<FnosSyncSection> {
     final lastError = (_cfg?['lastError'] ?? '').toString();
     if (lastError.isNotEmpty) return lastError;
     final at = (_cfg?['lastSyncAt'] as num?)?.toInt() ?? 0;
-    if (at <= 0) return '尚未同步过 · 同步歌单与喜欢（不含音乐文件）';
+    if (at <= 0) return '尚未同步过 · 同步歌单与喜欢';
+    final now = DateTime.now();
     final dt = DateTime.fromMillisecondsSinceEpoch(at);
     String two(int n) => n.toString().padLeft(2, '0');
-    return '上次同步：${dt.year}-${two(dt.month)}-${two(dt.day)} '
-        '${two(dt.hour)}:${two(dt.minute)}';
+    final diff = now.difference(dt).inSeconds.abs();
+    final clock = '${two(dt.hour)}:${two(dt.minute)}:${two(dt.second)}';
+    return diff <= 8 ? '上次同步：刚刚（$clock）' : '上次同步：$clock';
+  }
+
+  Widget _statusIcon(ColorScheme scheme) {
+    final lastError = (_cfg?['lastError'] ?? '').toString();
+    final running =
+        _isBusy || _cfg?['running'] == true || _cfg?['syncing'] == true;
+    if (running) {
+      return SizedBox(
+        width: 22,
+        height: 22,
+        child: CircularProgressIndicator(strokeWidth: 2.2, color: scheme.primary),
+      );
+    }
+    if (lastError.isNotEmpty) {
+      return const Icon(Icons.cloud_off_rounded, size: 22, color: Color(0xFFE5484D));
+    }
+    return Icon(Icons.cloud_done_rounded, size: 22, color: scheme.primary);
   }
 
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
-    final secondary = scheme.onSurface.withValues(alpha: 0.58);
+    final secondary = scheme.onSurface.withValues(alpha: 0.62);
+    final lib = _libraryOrNull();
 
     Widget body;
     if (_cfg == null && !_loadFailed) {
@@ -279,7 +347,7 @@ class _FnosSyncSectionState extends State<FnosSyncSection> {
         trailing: const Icon(Icons.refresh_rounded, size: 20),
         onTap: _load,
       );
-    } else if (!_loggedIn) {
+    } else if (_cfg!['loggedIn'] != true) {
       body = ListTile(
         leading: Icon(Icons.cloud_sync_outlined, size: 22, color: secondary),
         title: const Text('云同步', style: TextStyle(fontSize: 14.5)),
@@ -294,31 +362,29 @@ class _FnosSyncSectionState extends State<FnosSyncSection> {
           ),
           child: const Text('登录', style: TextStyle(fontSize: 13)),
         ),
+        onTap: _openDetail,
       );
     } else {
-      final lastError = (_cfg?['lastError'] ?? '').toString();
+      final lastError = (_cfg!['lastError'] ?? '').toString();
+      final countText = lib != null
+          ? '歌单 ${lib.playlists.length} · 喜欢 ${lib.liked.length} · '
+          : '';
       body = Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           ListTile(
-            leading: Icon(
-                lastError.isNotEmpty
-                    ? Icons.cloud_off_rounded
-                    : Icons.cloud_done_rounded,
-                size: 22,
-                color: lastError.isNotEmpty
-                    ? Colors.redAccent
-                    : scheme.primary),
+            leading: _statusIcon(scheme),
             title: Text('云同步 · ${_cfg!['username']}',
                 style: const TextStyle(fontSize: 14.5),
                 overflow: TextOverflow.ellipsis),
-            subtitle: Text(_statusLine(),
+            subtitle: Text('$countText${_statusLine()}',
                 maxLines: 3,
+                overflow: TextOverflow.ellipsis,
                 style: TextStyle(
                   fontSize: 11.5,
                   height: 1.4,
                   color: lastError.isNotEmpty
-                      ? Colors.redAccent
+                      ? const Color(0xFFE5484D)
                       : secondary,
                 )),
             trailing: IconButton(
@@ -327,42 +393,36 @@ class _FnosSyncSectionState extends State<FnosSyncSection> {
               onPressed: _busy ? null : _openEditDialog,
               icon: const Icon(Icons.edit_outlined, size: 20),
             ),
-            onTap: _busy ? null : _openEditDialog,
+            onTap: _openDetail,
           ),
           SwitchListTile(
             key: const Key('sync_auto_switch'),
             dense: true,
             value: _cfg!['autoSync'] != false,
-            onChanged: _busy ? null : _toggleAutoSync,
+            onChanged: _isBusy ? null : _toggleAutoSync,
             title: const Text('自动同步', style: TextStyle(fontSize: 13.5)),
-            subtitle: Text('后台定期同步，无需每次手动操作',
+            subtitle: Text('打开、退出与每 3 分钟自动同步',
                 style: TextStyle(fontSize: 11.5, color: secondary)),
           ),
           Padding(
-            padding: const EdgeInsets.fromLTRB(16, 2, 16, 12),
+            padding: const EdgeInsets.fromLTRB(16, 0, 16, 10),
             child: Row(
               children: [
                 Expanded(
-                  child: FilledButton.tonalIcon(
-                    key: const Key('sync_now_button'),
-                    onPressed: _busy ? null : () => _runSync(),
-                    icon: _busy
-                        ? const SizedBox(
-                            width: 16,
-                            height: 16,
-                            child: CircularProgressIndicator(strokeWidth: 2),
-                          )
-                        : const Icon(Icons.sync_rounded, size: 18),
-                    label: Text(_busy ? '同步中…' : '立即同步',
-                        style: const TextStyle(fontSize: 13)),
+                  child: Text(
+                    _isBusy
+                        ? '正在自动同步…'
+                        : (_cfg!['autoSync'] != false ? '自动同步已开启' : '自动同步已关闭'),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(fontSize: 12, color: secondary),
                   ),
                 ),
-                const SizedBox(width: 12),
                 TextButton(
                   key: const Key('sync_logout_button'),
-                  onPressed: _busy ? null : _confirmLogout,
+                  onPressed: _isBusy ? null : _confirmLogout,
                   child: const Text('退出登录',
-                      style: TextStyle(fontSize: 13, color: Colors.redAccent)),
+                      style: TextStyle(fontSize: 13, color: Color(0xFFE5484D))),
                 ),
               ],
             ),
@@ -377,7 +437,11 @@ class _FnosSyncSectionState extends State<FnosSyncSection> {
         elevation: 0,
         margin: EdgeInsets.zero,
         color: scheme.surfaceContainerHighest.withValues(alpha: 0.42),
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(16),
+          side: BorderSide(color: scheme.onSurface.withValues(alpha: 0.07)),
+        ),
+        clipBehavior: Clip.antiAlias,
         child: body,
       ),
     );
@@ -443,8 +507,15 @@ class _FnosLoginDialogState extends State<_FnosLoginDialog> {
 
   @override
   Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
     return AlertDialog(
-      title: const Text('云同步登录', style: TextStyle(fontSize: 17)),
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(22)),
+      backgroundColor: scheme.surface,
+      surfaceTintColor: Colors.transparent,
+      titlePadding: const EdgeInsets.fromLTRB(24, 22, 24, 6),
+      contentPadding: const EdgeInsets.fromLTRB(24, 8, 24, 8),
+      actionsPadding: const EdgeInsets.fromLTRB(20, 4, 20, 18),
+      title: const Text('云同步登录', style: TextStyle(fontSize: 17, fontWeight: FontWeight.w700)),
       content: ConstrainedBox(
         constraints: const BoxConstraints(maxWidth: 380),
         child: SingleChildScrollView(
@@ -471,11 +542,11 @@ class _FnosLoginDialogState extends State<_FnosLoginDialog> {
                 autocorrect: false,
                 enableSuggestions: false,
                 textInputAction: TextInputAction.next,
-                decoration: const InputDecoration(
+                decoration: InputDecoration(
                   labelText: '账户',
                   hintText: '请输入账户',
                   prefixIcon: Icon(Icons.person_outline_rounded),
-                  border: OutlineInputBorder(),
+                  border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
                 ),
               ),
               const SizedBox(height: 12),
@@ -492,7 +563,7 @@ class _FnosLoginDialogState extends State<_FnosLoginDialog> {
                   labelText: '密码',
                   hintText: '请输入密码',
                   prefixIcon: const Icon(Icons.lock_outline_rounded),
-                  border: const OutlineInputBorder(),
+                  border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
                   suffixIcon: IconButton(
                     tooltip: _showPass ? '隐藏密码' : '显示密码',
                     onPressed: () =>
@@ -504,11 +575,22 @@ class _FnosLoginDialogState extends State<_FnosLoginDialog> {
                 ),
               ),
               if (_error != null) ...[
-                const SizedBox(height: 10),
-                Text(_error!,
-                    key: const Key('sync_login_error'),
-                    style: const TextStyle(
-                        fontSize: 12.5, color: Colors.redAccent, height: 1.4)),
+                const SizedBox(height: 12),
+                Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFFE5484D).withValues(alpha: 0.1),
+                    borderRadius: BorderRadius.circular(10),
+                    border: Border.all(
+                        color: const Color(0xFFE5484D).withValues(alpha: 0.3)),
+                  ),
+                  child: Text(_error!,
+                      key: const Key('sync_login_error'),
+                      style: const TextStyle(
+                          fontSize: 12.5,
+                          color: Color(0xFFE5484D),
+                          height: 1.4)),
+                ),
               ],
             ],
           ),
@@ -636,7 +718,7 @@ class _FnosEditDialogState extends State<_FnosEditDialog> {
                 enabled: !_busy,
                 autocorrect: false,
                 enableSuggestions: false,
-                decoration: const InputDecoration(
+                decoration: InputDecoration(
                   labelText: '账户',
                   border: OutlineInputBorder(),
                 ),

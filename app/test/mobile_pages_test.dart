@@ -143,7 +143,7 @@ void main() {
     await tester.pump(const Duration(milliseconds: 400));
 
     // Three thumb-sized navigation cards on the left edge.
-    for (final label in ['发现', '排行', '我的']) {
+    for (final label in ['发现', '排行', '我的音乐']) {
       final r = tester.getRect(find.text(label));
       expect(r.left, lessThan(110), reason: '$label must sit in the left rail');
     }

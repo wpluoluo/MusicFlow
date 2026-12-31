@@ -890,9 +890,12 @@ func RunServer(port int) error {
 			http.Error(w, "method not allowed", 405)
 			return
 		}
-		// In-memory caches only: cover and lyric lookups plus the health table.
-		clearLookupCaches()
-		writeJSON(w, map[string]any{"ok": true})
+		// In-memory lookup caches plus any engine-owned disk cache folder.
+		writeJSON(w, clearEngineCaches())
+	})
+
+	mux.HandleFunc("/cache/stats", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, map[string]any{"ok": true, "bytes": engineCacheSize()})
 	})
 
 	mux.HandleFunc("/settings", func(w http.ResponseWriter, r *http.Request) {
@@ -1074,6 +1077,7 @@ func RunServer(port int) error {
 	})
 
 	registerSyncRoutes(mux)
+	registerLocalStreamRoutes(mux)
 
 	addr := fmt.Sprintf("127.0.0.1:%d", port)
 	ln, err := net.Listen("tcp", addr)

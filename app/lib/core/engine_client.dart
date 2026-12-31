@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/services.dart';
@@ -314,8 +315,36 @@ class EngineClient {
 
   /// Drops the engine's cached cover and lyric lookups.
   Future<bool> clearCache() async {
-    final r = await _post('/cache/clear', <String, dynamic>{});
-    return r is Map && r['ok'] == true;
+    final r = await clearCacheDetailed();
+    return r['ok'] == true;
+  }
+
+  /// Clears engine caches and returns `{ok, freedBytes, bytes}` when available.
+  Future<Map<String, dynamic>> clearCacheDetailed() async {
+    try {
+      final r = await _post('/cache/clear', <String, dynamic>{});
+      if (r is Map) return r.cast<String, dynamic>();
+      return {'ok': false};
+    } catch (e) {
+      return {'ok': false, 'error': '$e'};
+    }
+  }
+
+  Future<Map<String, dynamic>> cacheStats() async {
+    final raw = await _get('/cache/stats');
+    return raw is Map<String, dynamic> ? raw : <String, dynamic>{};
+  }
+
+  /// Loopback HTTP URL that streams a downloaded audio file (supports Range).
+  String localStreamUrl(String path) =>
+      _uri('/local/stream', {'path': path}).toString();
+
+  Future<String> localLyric(String path) async {
+    try {
+      final raw = await _get('/local/lyric', {'path': path});
+      if (raw is Map && raw['lyric'] is String) return raw['lyric'] as String;
+    } catch (_) {}
+    return '';
   }
 
   Future<Map<String, dynamic>> engineSettings() async {
@@ -361,10 +390,111 @@ class EngineClient {
     }, const Duration(seconds: 75));
   }
 
+  /// Live sync progress: `{running, stage, startedAt, doneSeq, lastResult, history}`.
+  Future<Map<String, dynamic>> syncStatus() {
+    return _syncRequest('GET', '/sync/status', null, const Duration(seconds: 8));
+  }
+
+  /// Most recent sync runs (newest first, up to 10 entries).
+  Future<List<Map<String, dynamic>>> syncHistory() async {
+    final r = await _syncRequest('GET', '/sync/history', null,
+        const Duration(seconds: 10));
+    final list = r['history'];
+    if (list is! List) return const [];
+    return list.whereType<Map>().map((e) => e.cast<String, dynamic>()).toList();
+  }
+
   /// Runs a bidirectional sync right now.
-  Future<Map<String, dynamic>> runSync() {
-    return _syncRequest('POST', '/sync/run', const {},
-        const Duration(seconds: 120));
+  ///
+  /// The engine serialises concurrent runs instead of rejecting manual syncs.
+  /// The HTTP wait is generous (300s) and if it still times out we poll
+  /// `/sync/status` so a sync that actually succeeded in the background is never
+  /// reported as a false failure to the user.
+  Future<Map<String, dynamic>> runSync() async {
+    final startedMs = DateTime.now().millisecondsSinceEpoch;
+    int? baseSeq;
+    try {
+      final st = await syncStatus();
+      baseSeq = (st['doneSeq'] as num?)?.toInt();
+    } catch (_) {}
+
+    Future<Map<String, dynamic>> postRun() => _syncRequest(
+        'POST', '/sync/run', const {}, const Duration(seconds: 300));
+
+    try {
+      final res = await postRun();
+      final msg = (res['error'] ?? res['message'] ?? '').toString();
+      if (res['ok'] != true && _looksBusy(msg)) {
+        final settled = await _pollSyncSettled(
+          sinceMs: startedMs,
+          baseSeq: baseSeq,
+          maxWait: const Duration(seconds: 90),
+        );
+        if (settled != null) return settled;
+        return postRun();
+      }
+      return res;
+    } on TimeoutException {
+      final settled = await _pollSyncSettled(
+        sinceMs: startedMs,
+        baseSeq: baseSeq,
+        maxWait: const Duration(seconds: 120),
+      );
+      if (settled != null) return settled;
+      return {
+        'ok': false,
+        'timeout': true,
+        'error': '同步请求等待超时，后台可能仍在传输，请稍后在同步记录中确认结果',
+      };
+    }
+  }
+
+  static bool _looksBusy(String msg) =>
+      msg.contains('正在同步中') || msg.toLowerCase().contains('already running');
+
+  Future<Map<String, dynamic>?> _pollSyncSettled({
+    required int sinceMs,
+    required int? baseSeq,
+    required Duration maxWait,
+  }) async {
+    final deadline = DateTime.now().add(maxWait);
+    bool sawRunning = false;
+    while (DateTime.now().isBefore(deadline)) {
+      await Future<void>.delayed(const Duration(seconds: 2));
+      Map<String, dynamic>? st;
+      try {
+        st = await syncStatus();
+      } catch (_) {
+        continue;
+      }
+      final running = st['running'] == true || st['syncing'] == true;
+      if (running) {
+        sawRunning = true;
+        continue;
+      }
+      final seq = (st['doneSeq'] as num?)?.toInt();
+      final lrRaw = st['lastResult'];
+      final lr = lrRaw is Map ? lrRaw.cast<String, dynamic>() : null;
+      final endedAt = lr == null ? 0 : ((lr['endedAt'] as num?)?.toInt() ?? 0);
+      final seqAdvanced = seq != null && (baseSeq == null || seq != baseSeq);
+      if (lr != null && (endedAt >= sinceMs - 10000 || (sawRunning && seqAdvanced))) {
+        return {
+          ...lr,
+          if (st['history'] != null) 'history': st['history'],
+        };
+      }
+      if (!sawRunning && seqAdvanced && lr != null) {
+        return {
+          ...lr,
+          if (st['history'] != null) 'history': st['history'],
+        };
+      }
+      if (!sawRunning && baseSeq != null && seq == null) {
+        // Old engine without doneSeq: fall back once to a real run.
+        break;
+      }
+    }
+    return null;
   }
 
   /// Clears saved account and password on this device.

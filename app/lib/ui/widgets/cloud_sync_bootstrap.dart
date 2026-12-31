@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
+import '../../core/cloud_sync_coordinator.dart';
 import '../../core/engine_client.dart';
 import '../../core/library_store.dart';
 import 'fnos_sync_section.dart';
@@ -49,16 +50,20 @@ class _CloudSyncBootstrapState extends State<CloudSyncBootstrap> {
     }
     if (!mounted) return;
 
+    final libStore = context.read<LibraryStore>();
+    final coord = CloudSyncCoordinator.instance
+      ..attach(engine: engine, library: libStore);
+
     if (cfg['loggedIn'] == true) {
+      var ranOpenSync = false;
       if (cfg['autoSync'] != false && !CloudSyncSession.startupSyncAttempted) {
         CloudSyncSession.startupSyncAttempted = true;
-        try {
-          await engine.runSync();
-        } catch (_) {}
+        ranOpenSync = true;
+        await coord.syncOnOpen();
       }
-      if (mounted) {
+      if (!ranOpenSync && mounted) {
         try {
-          await context.read<LibraryStore>().refresh(silent: true);
+          await libStore.refresh(silent: true);
         } catch (_) {}
       }
       return;
@@ -73,15 +78,17 @@ class _CloudSyncBootstrapState extends State<CloudSyncBootstrap> {
     if (ok != true || !mounted) return;
     final messenger = ScaffoldMessenger.maybeOf(context);
     CloudSyncSession.startupSyncAttempted = true;
+    coord.markOpenSyncDone();
     Map<String, dynamic> r;
     try {
       r = await engine.runSync();
     } catch (e) {
       r = <String, dynamic>{'ok': false, 'error': '$e'};
     }
+    coord.noteExternalSyncCompleted();
     if (!mounted) return;
     try {
-      await context.read<LibraryStore>().refresh(silent: true);
+      await libStore.refresh(silent: true);
     } catch (_) {}
     final msg = r['ok'] == true
         ? ((r['message'] as String?)?.isNotEmpty == true

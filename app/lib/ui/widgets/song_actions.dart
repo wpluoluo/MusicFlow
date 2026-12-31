@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 
 import '../../core/engine_client.dart';
@@ -7,6 +8,7 @@ import '../../core/models.dart';
 import '../../core/player_controller.dart';
 import '../../core/settings_store.dart';
 import '../responsive.dart';
+import '../nav_actions.dart';
 import 'song_action_sheet.dart';
 
 /// Shows the track action menu.
@@ -23,10 +25,14 @@ Future<void> showSongActions(
   /// button's rect this is more reliable than walking the context's render
   /// object, which may belong to a whole page.
   Rect? anchorRect,
+
+  /// True when opened by a right-click pointer position rather than a button.
+  bool fromPointer = false,
 }) async {
   if (!isDesktopLayout(context)) {
     await showModalBottomSheet(
       context: context,
+      isScrollControlled: true,
       backgroundColor: Theme.of(context).colorScheme.surface,
       shape: const RoundedRectangleBorder(
         borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
@@ -55,11 +61,11 @@ Future<void> showSongActions(
   }
 
   final screen = overlayBox.size;
-  const menuWidth = 268.0;
+  const menuWidth = 272.0;
   // Rough height used only to decide whether there is room below.
-  const probeHeight = 240.0;
+  const probeHeight = 360.0;
 
-  var left = rect.right - menuWidth;
+  var left = fromPointer ? rect.left : rect.right - menuWidth;
   left = left.clamp(8.0, (screen.width - menuWidth - 8).clamp(8.0, double.infinity));
 
   // Decide the side, then anchor by the edge that touches the button. Anchoring
@@ -82,7 +88,9 @@ Future<void> showSongActions(
       // positioned entry and appears in a corner instead of centred.
       hostContext: context,
       onRemovedFromPlaylist: onRemovedFromPlaylist,
-      onClose: () => entry.remove(),
+      onClose: () {
+        if (entry.mounted) entry.remove();
+      },
     ),
   );
   overlayState.insert(entry);
@@ -121,7 +129,14 @@ class _AnchoredMenu extends StatefulWidget {
 }
 
 class _AnchoredMenuState extends State<_AnchoredMenu> {
+  final FocusNode _focusNode = FocusNode(debugLabel: 'songMenu');
   String? _status;
+
+  @override
+  void dispose() {
+    _focusNode.dispose();
+    super.dispose();
+  }
 
   /// True when the inline playlist list under "添加到歌单" is expanded.
   bool _playlistOpen = false;
@@ -135,7 +150,18 @@ class _AnchoredMenuState extends State<_AnchoredMenu> {
     final store = context.watch<LibraryStore>();
     final liked = store.isLiked(widget.song);
 
-    return Stack(
+    return Focus(
+      focusNode: _focusNode,
+      autofocus: true,
+      onKeyEvent: (node, event) {
+        if (event is KeyDownEvent &&
+            event.logicalKey == LogicalKeyboardKey.escape) {
+          _close();
+          return KeyEventResult.handled;
+        }
+        return KeyEventResult.ignored;
+      },
+      child: Stack(
       children: [
         // Scrim: click anywhere else to dismiss.
         Positioned.fill(
@@ -154,7 +180,11 @@ class _AnchoredMenuState extends State<_AnchoredMenu> {
             color: scheme.surface,
             elevation: 12,
             borderRadius: BorderRadius.circular(12),
-            child: Padding(
+            child: ConstrainedBox(
+              constraints: BoxConstraints(
+                  maxHeight: MediaQuery.sizeOf(context).height - 40),
+              child: SingleChildScrollView(
+              child: Padding(
               padding: const EdgeInsets.symmetric(vertical: 6),
               child: Column(
                 mainAxisSize: MainAxisSize.min,
@@ -183,6 +213,30 @@ class _AnchoredMenuState extends State<_AnchoredMenu> {
                   Divider(
                       height: 1,
                       color: scheme.onSurface.withValues(alpha: 0.07)),
+                  Builder(builder: (ctx) {
+                    PlayerController? player;
+                    try {
+                      player = ctx.watch<PlayerController>();
+                    } catch (_) {
+                      player = null;
+                    }
+                    final p = player;
+                    if (p == null) return const SizedBox.shrink();
+                    final cur = p.currentSong;
+                    if (cur != null && cur.sameTrack(widget.song)) {
+                      return _item(
+                        p.audioRunning
+                            ? Icons.pause_rounded
+                            : Icons.play_arrow_rounded,
+                        p.audioRunning ? '暂停播放' : '继续播放',
+                        onTap: () {
+                          _close();
+                          p.toggle();
+                        },
+                      );
+                    }
+                    return const SizedBox.shrink();
+                  }),
                   _item(
                     liked ? Icons.favorite_rounded : Icons.favorite_border_rounded,
                     liked ? '取消喜欢' : '喜欢',
@@ -197,7 +251,21 @@ class _AnchoredMenuState extends State<_AnchoredMenu> {
                       onTap: _playNext),
                   _item(Icons.queue_rounded, '添加到播放队列',
                       onTap: _appendQueue),
-                  _item(Icons.download_rounded, '下载到本地', onTap: _download),
+                  if (widget.song.artist.trim().isNotEmpty && !widget.song.isLocal)
+                    _item(Icons.person_outline_rounded, '查看歌手', onTap: () {
+                      _close();
+                      openArtistByName(widget.hostContext, widget.song.artist);
+                    }),
+                  if (widget.song.album.trim().isNotEmpty &&
+                      !widget.song.isLocal &&
+                      widget.song.album != '—')
+                    _item(Icons.album_outlined, '查看专辑', onTap: () {
+                      _close();
+                      openAlbumByName(widget.hostContext,
+                          albumName: widget.song.album, artist: widget.song.artist);
+                    }),
+                  if (!widget.song.isLocal)
+                    _item(Icons.download_rounded, '下载到本地', onTap: _download),
                   if (widget.onRemovedFromPlaylist != null)
                     _item(Icons.remove_circle_outline_rounded, '从歌单移除',
                         onTap: () {
@@ -214,9 +282,12 @@ class _AnchoredMenuState extends State<_AnchoredMenu> {
                 ],
               ),
             ),
+            ),
+            ),
           ),
         ),
       ],
+      ),
     );
   }
 
@@ -378,14 +449,30 @@ class _AnchoredMenuState extends State<_AnchoredMenu> {
   }
 
   void _playNext() {
-    final player = widget.hostContext.read<PlayerController>();
+    final player = _playerOrNull();
+    if (player == null) {
+      _close();
+      return;
+    }
     player.playNext(widget.song);
     _close();
-    _toast('将在下一首播放');
+    _toast('已加入优先插播，下一首播放');
+  }
+
+  PlayerController? _playerOrNull() {
+    try {
+      return widget.hostContext.read<PlayerController>();
+    } catch (_) {
+      return null;
+    }
   }
 
   void _appendQueue() {
-    final player = widget.hostContext.read<PlayerController>();
+    final player = _playerOrNull();
+    if (player == null) {
+      _close();
+      return;
+    }
     player.appendToQueue(widget.song);
     _close();
     _toast('已添加到播放队列');

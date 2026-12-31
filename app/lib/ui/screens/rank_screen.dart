@@ -171,8 +171,10 @@ class _RankScreenState extends State<RankScreen> {
                                 style: TextStyle(
                                     fontSize: 10.5,
                                     height: 1.2,
-                                    color: Colors.white
-                                        .withValues(alpha: 0.35))),
+                                    color: Theme.of(context)
+                                        .colorScheme
+                                        .onSurface
+                                        .withValues(alpha: 0.6))),
                         ],
                       ),
                     ),

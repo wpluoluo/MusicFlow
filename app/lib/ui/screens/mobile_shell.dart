@@ -10,15 +10,9 @@ import 'rank_screen.dart';
 
 /// Mobile shell.
 ///
-/// Portrait has no tab bar: the bottom belongs to the player, and navigation
-/// lives in the home page header and its entry cards. Tabs cost 52px of
-/// permanent height to reach things that were already one tap away.
-///
-/// Landscape gets a different shape again. There the screen is wide and short,
-/// so a bottom bar would eat a fifth of the height, and simply showing the
-/// desktop sidebar would hand a touch user mouse-sized rows. Instead the left
-/// edge becomes a column of large cards — thumb-sized, one clear tap each —
-/// and the content sits to their right.
+/// Portrait uses a bottom navigation bar (发现 / 排行 / 我的) with the mini
+/// player bar floating right above it. Landscape keeps the left thumb-card rail
+/// (发现 / 排行 / 我的音乐) so the bottom stays free on short screens.
 class MobileShell extends StatefulWidget {
   const MobileShell({super.key});
 
@@ -27,12 +21,14 @@ class MobileShell extends StatefulWidget {
 }
 
 class _MobileShellState extends State<MobileShell> {
+  static const double _portraitNavHeight = 62;
+
   int _section = 0;
 
-  static const _entries = <({IconData icon, String label})>[
-    (icon: Icons.explore_rounded, label: '发现'),
-    (icon: Icons.leaderboard_rounded, label: '排行'),
-    (icon: Icons.library_music_rounded, label: '我的'),
+  static const _entries = <({IconData icon, IconData selectedIcon, String label})>[
+    (icon: Icons.explore_outlined, selectedIcon: Icons.explore_rounded, label: '发现'),
+    (icon: Icons.leaderboard_outlined, selectedIcon: Icons.leaderboard_rounded, label: '排行'),
+    (icon: Icons.library_music_outlined, selectedIcon: Icons.library_music_rounded, label: '我的'),
   ];
 
   @override
@@ -42,7 +38,10 @@ class _MobileShellState extends State<MobileShell> {
     final hasTrack = player.currentSong != null;
     final media = MediaQuery.of(context);
     final landscape = media.size.width > media.size.height;
-    final barInset = hasTrack ? (landscape ? 74.0 : 96.0) : 0.0;
+    final navExtent =
+        landscape ? 0.0 : (_portraitNavHeight + media.padding.bottom);
+    final playerBarExtent = hasTrack ? (landscape ? 74.0 : 98.0) : 0.0;
+    final contentBottomInset = navExtent + playerBarExtent;
 
     final content = switch (_section) {
       1 => const RankScreen(),
@@ -62,7 +61,7 @@ class _MobileShellState extends State<MobileShell> {
                 height: 280,
                 decoration: BoxDecoration(
                   gradient: RadialGradient(colors: [
-                    scheme.primary.withValues(alpha: 0.16),
+                    scheme.primary.withValues(alpha: 0.14),
                     scheme.primary.withValues(alpha: 0),
                   ]),
                 ),
@@ -72,7 +71,7 @@ class _MobileShellState extends State<MobileShell> {
           SafeArea(
             bottom: false,
             child: Padding(
-              padding: EdgeInsets.only(bottom: barInset),
+              padding: EdgeInsets.only(bottom: contentBottomInset),
               child: landscape
                   ? Row(
                       children: [
@@ -84,14 +83,23 @@ class _MobileShellState extends State<MobileShell> {
                   : content,
             ),
           ),
-          // Update prompt floats just above the player bar (or the bottom edge
-          // when nothing is playing) on every section.
+          if (!landscape)
+            Positioned(
+              left: 0,
+              right: 0,
+              bottom: 0,
+              child: _PortraitBottomBar(
+                entries: _entries,
+                selected: _section,
+                bottomPadding: media.padding.bottom,
+                height: _portraitNavHeight,
+                onSelect: (i) => setState(() => _section = i),
+              ),
+            ),
           Positioned(
             left: 10,
             right: 10,
-            bottom: hasTrack
-                ? barInset + media.padding.bottom + 8
-                : media.padding.bottom + 12,
+            bottom: contentBottomInset + media.padding.bottom * (landscape ? 1 : 0) + (hasTrack || !landscape ? 8 : 12),
             child: Center(
               child: ConstrainedBox(
                 constraints: BoxConstraints(
@@ -101,16 +109,14 @@ class _MobileShellState extends State<MobileShell> {
               ),
             ),
           ),
-          // Floating, not docked: the page stays visible behind and around it.
           if (hasTrack)
             Positioned(
               left: 0,
               right: 0,
-              bottom: 0,
+              bottom: landscape ? 0 : navExtent,
               child: SafeArea(
                 top: false,
-                // Capped and centred in landscape: a bar spanning 800px reads as
-                // a band across the screen, not as something floating over it.
+                bottom: landscape,
                 child: Center(
                   child: ConstrainedBox(
                     constraints: BoxConstraints(
@@ -126,12 +132,6 @@ class _MobileShellState extends State<MobileShell> {
     );
   }
 
-  /// The landscape navigation: a column of touch cards on the left edge.
-  ///
-  /// Deliberately not the desktop sidebar. That one is a list of text rows sized
-  /// for a mouse; here each entry is a card with a glyph, large enough to hit
-  /// with a thumb, and the selected one is filled so the current location is
-  /// obvious at a glance.
   Widget _landscapeRail(ColorScheme scheme) {
     return Container(
       width: 152,
@@ -141,13 +141,87 @@ class _MobileShellState extends State<MobileShell> {
           for (var i = 0; i < _entries.length; i++) ...[
             if (i > 0) const SizedBox(height: 8),
             _RailCard(
-              icon: _entries[i].icon,
-              label: _entries[i].label,
+              icon: _entries[i].selectedIcon,
+              label: i == 2 ? '我的音乐' : _entries[i].label,
               selected: _section == i,
               onTap: () => setState(() => _section = i),
             ),
           ],
         ],
+      ),
+    );
+  }
+}
+
+class _PortraitBottomBar extends StatelessWidget {
+  const _PortraitBottomBar({
+    required this.entries,
+    required this.selected,
+    required this.bottomPadding,
+    required this.height,
+    required this.onSelect,
+  });
+
+  final List<({IconData icon, IconData selectedIcon, String label})> entries;
+  final int selected;
+  final double bottomPadding;
+  final double height;
+  final ValueChanged<int> onSelect;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    return Material(
+      key: const Key('mobile_bottom_nav_bar'),
+      color: scheme.surface.withValues(alpha: 0.97),
+      child: Container(
+        height: height + bottomPadding,
+        padding: EdgeInsets.only(bottom: bottomPadding),
+        decoration: BoxDecoration(
+          border: Border(
+            top: BorderSide(color: scheme.onSurface.withValues(alpha: 0.08)),
+          ),
+        ),
+        child: Row(
+          children: [
+            for (var i = 0; i < entries.length; i++)
+              Expanded(
+                child: InkWell(
+                  key: Key('mobile_nav_${entries[i].label}'),
+                  onTap: () => onSelect(i),
+                  child: Column(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: [
+                      Icon(
+                        selected == i
+                            ? entries[i].selectedIcon
+                            : entries[i].icon,
+                        size: 22,
+                        color: selected == i
+                            ? scheme.primary
+                            : scheme.onSurface.withValues(alpha: 0.56),
+                      ),
+                      const SizedBox(height: 3),
+                      Text(
+                        entries[i].label,
+                        maxLines: 1,
+                        style: TextStyle(
+                          fontSize: 11,
+                          height: 1.1,
+                          fontWeight: selected == i
+                              ? FontWeight.w700
+                              : FontWeight.w500,
+                          color: selected == i
+                              ? scheme.primary
+                              : scheme.onSurface.withValues(alpha: 0.62),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+          ],
+        ),
       ),
     );
   }
@@ -178,10 +252,8 @@ class _RailCardState extends State<_RailCard> {
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
     final on = widget.selected;
+    final onPrimary = scheme.onPrimary;
 
-    // Selected uses the accent as a full gradient with white content; unselected
-    // stays a quiet translucent surface. The difference has to be obvious at a
-    // glance because it is also the only indicator of the current section.
     return GestureDetector(
       onTapDown: (_) => setState(() => _down = true),
       onTapUp: (_) => setState(() => _down = false),
@@ -195,7 +267,7 @@ class _RailCardState extends State<_RailCard> {
           duration: const Duration(milliseconds: 180),
           curve: Curves.easeOut,
           margin: const EdgeInsets.only(bottom: 10),
-          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 10),
+          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 10),
           decoration: BoxDecoration(
             borderRadius: BorderRadius.circular(18),
             gradient: on
@@ -204,45 +276,35 @@ class _RailCardState extends State<_RailCard> {
                     end: Alignment.bottomRight,
                     colors: [
                       scheme.primary,
-                      Color.lerp(scheme.primary, Colors.white, 0.30)!,
+                      Color.lerp(scheme.primary, onPrimary, 0.18)!,
                     ],
                   )
                 : null,
             color: on ? null : scheme.onSurface.withValues(alpha: 0.055),
             border: Border.all(
               color: on
-                  ? Colors.white.withValues(alpha: 0.22)
+                  ? scheme.primary.withValues(alpha: 0.4)
                   : scheme.onSurface.withValues(alpha: 0.07),
             ),
-            boxShadow: on
-                ? [
-                    BoxShadow(
-                      color: scheme.primary.withValues(alpha: 0.35),
-                      blurRadius: 16,
-                      offset: const Offset(0, 5),
-                    ),
-                  ]
-                : null,
           ),
           child: Column(
             mainAxisAlignment: MainAxisAlignment.center,
             children: [
-              // Badge keeps the glyph optically centred regardless of icon shape.
               Container(
                 width: 38,
                 height: 38,
                 decoration: BoxDecoration(
                   shape: BoxShape.circle,
                   color: on
-                      ? Colors.white.withValues(alpha: 0.22)
+                      ? onPrimary.withValues(alpha: 0.22)
                       : scheme.onSurface.withValues(alpha: 0.08),
                 ),
                 child: Icon(
                   widget.icon,
                   size: 21,
                   color: on
-                      ? Colors.white
-                      : scheme.onSurface.withValues(alpha: 0.70),
+                      ? onPrimary
+                      : scheme.onSurface.withValues(alpha: 0.72),
                 ),
               ),
               const SizedBox(height: 8),
@@ -252,12 +314,12 @@ class _RailCardState extends State<_RailCard> {
                 overflow: TextOverflow.ellipsis,
                 textAlign: TextAlign.center,
                 style: TextStyle(
-                  fontSize: 13.5,
+                  fontSize: 13,
                   height: 1.1,
                   fontWeight: FontWeight.w600,
                   color: on
-                      ? Colors.white
-                      : scheme.onSurface.withValues(alpha: 0.66),
+                      ? onPrimary
+                      : scheme.onSurface.withValues(alpha: 0.68),
                 ),
               ),
             ],

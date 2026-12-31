@@ -1,10 +1,12 @@
 import 'dart:math' as math;
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:just_audio/just_audio.dart';
 import 'package:media_kit/media_kit.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import 'desktop_audio.dart';
 import 'audio_meter.dart';
@@ -42,7 +44,15 @@ class PlayerController extends ChangeNotifier {
     // the end of every song, which made the queue and loop modes meaningless.
     // The player is a state source, not a set of independent flags. Both streams
     // only ever feed the phase, and the phase decides what the UI sees.
-    _playerSubs.add(_player.playerStateStream.listen((_) => _syncPhase()));
+    _playerSubs.add(_player.playerStateStream.listen((st) {
+      _syncPhase();
+      if (!st.playing) _schedulePersist();
+    }));
+    _volumeSub = _player.volumeStream.listen((v) {
+      _volume = v;
+      if (v >= 0.15) _volumeBeforeMute = v;
+    });
+    _playerSubs.add(_volumeSub!);
     _playerSubs.add(_player.processingStateStream.listen((state) {
       _syncPhase();
       if (state != ProcessingState.completed) return;
@@ -152,6 +162,27 @@ class PlayerController extends ChangeNotifier {
 
   List<Song> _queue = [];
   int _index = -1;
+  int _priorityCount = 0;
+
+  /// Persistent queue fields. Disabled by default so tests never touch disk
+  /// or schedule background timers unless explicitly enabled.
+  static const _kQueueKey = 'playerQueueJson';
+  static const _kIndexKey = 'playerQueueIndex';
+  static const _kPosKey = 'playerQueuePositionMs';
+  static const _kModeKey = 'playerQueueMode';
+  bool persistenceEnabled = false;
+  bool _hasRestoredQueue = false;
+  Duration? _pendingResumePosition;
+  Timer? _persistDebounce;
+  Timer? _positionPersistTimer;
+  StreamSubscription<double>? _volumeSub;
+
+  double _volume = 1.0;
+  bool _muted = false;
+  double _volumeBeforeMute = 1.0;
+  bool _ducking = false;
+  double _volumeBeforeDuck = 1.0;
+  bool _userOverrodeDuck = false;
   Resolved? _current;
   /// True while a track is being resolved. Part of the phase, not a state of its
   /// own: the interface only ever asks for the phase.
@@ -164,6 +195,18 @@ class PlayerController extends ChangeNotifier {
   Song? get currentSong => (_index >= 0 && _index < _queue.length) ? _queue[_index] : null;
   Resolved? get current => _current;
   List<Song> get queue => List.unmodifiable(_queue);
+
+  /// Number of priority ("play next") tracks sitting right after [_index].
+  int get priorityCount => _priorityCount;
+  int get currentIndex => _index;
+
+  List<Song> get priorityTracks {
+    if (_priorityCount <= 0 || _index + 1 >= _queue.length) return const [];
+    final end = (_index + 1 + _priorityCount).clamp(0, _queue.length);
+    return List.unmodifiable(_queue.sublist(_index + 1, end));
+  }
+
+  double get volume => _volume;
   /// The single source of truth for what the player is doing.
   PlaybackPhase get phase => derivePhase(
         hasTrack: currentSong != null,
@@ -188,10 +231,38 @@ class PlayerController extends ChangeNotifier {
   bool get shuffle => _mode == PlayMode.shuffle;
 
   Future<void> playQueue(List<Song> songs, int startIndex) async {
-    if (songs.isEmpty) return;
+    if (songs.isEmpty) {
+      _clearToEmptyQueue();
+      return;
+    }
+    _clearDuckOnNewTrack();
+    _priorityCount = 0;
+    _pendingResumePosition = null;
     _queue = List.of(songs);
     _index = startIndex.clamp(0, songs.length - 1);
-    await _loadCurrent(autoPlay: true);
+    _advancing = true;
+    final seq = ++_loadSeq;
+    _schedulePersist();
+    try {
+      await _loadCurrent(autoPlay: true, seq: seq);
+    } finally {
+      if (seq == _loadSeq) _advancing = false;
+    }
+  }
+
+  /// Plays the track at [index] of the current queue (e.g. tapping a queue row).
+  Future<void> playAt(int index) async {
+    if (index < 0 || index >= _queue.length || _disposed) return;
+    final seq = ++_loadSeq;
+    _advancing = true;
+    try {
+      _clearDuckOnNewTrack();
+      _pendingResumePosition = null;
+      _reorderPriorityAround(index);
+      await _loadCurrent(autoPlay: true, seq: seq);
+    } finally {
+      if (seq == _loadSeq) _advancing = false;
+    }
   }
 
   /// Plays [song] immediately. When [context] is given the surrounding list
@@ -199,13 +270,23 @@ class PlayerController extends ChangeNotifier {
   Future<void> playSong(Song song, {List<Song>? context}) async {
     if (context != null && context.isNotEmpty) {
       var i = context.indexWhere((s) => s.key == song.key);
+      if (i < 0) i = context.indexWhere((s) => s.sameTrack(song));
       if (i < 0) i = 0;
       await playQueue(context, i);
       return;
     }
+    _clearDuckOnNewTrack();
     _queue = [song];
     _index = 0;
-    await _loadCurrent(autoPlay: true);
+    _priorityCount = 0;
+    _pendingResumePosition = null;
+    _advancing = true;
+    final seq = ++_loadSeq;
+    try {
+      await _loadCurrent(autoPlay: true, seq: seq);
+    } finally {
+      if (seq == _loadSeq) _advancing = false;
+    }
   }
 
   /// Increments per load so a slow resolve of an earlier track cannot land
@@ -213,10 +294,12 @@ class PlayerController extends ChangeNotifier {
   /// song the user actually picked.
   int _loadSeq = 0;
 
-  Future<void> _loadCurrent({bool autoPlay = false}) async {
+  Future<void> _loadCurrent({bool autoPlay = false, int? seq}) async {
+    if (_disposed) return;
     final song = currentSong;
     if (song == null) return;
-    final seq = ++_loadSeq;
+    final mySeq = seq ?? ++_loadSeq;
+    if (mySeq > _loadSeq) _loadSeq = mySeq;
     _resolving = true;
     _error = null;
     // Drop the previous track's resolution immediately: it belongs to a
@@ -225,40 +308,68 @@ class PlayerController extends ChangeNotifier {
     _current = null;
     _notify();
     try {
-      final resolved = await _engine.resolveWithRetry(song);
+      final Resolved resolved;
+      if (song.isLocal) {
+        final lyric = await _engine.localLyric(song.id).catchError((_) => '');
+        resolved = Resolved(
+          url: _engine.localStreamUrl(song.id),
+          lyric: lyric,
+          source: 'local',
+          cover: song.cover,
+          bitrate: song.bitrate,
+        );
+      } else {
+        resolved = await _engine.resolveWithRetry(song);
+      }
       // Another load started while this one was resolving: its track is the
       // one the user wants, so this answer is discarded before it touches the
       // player. Without the check a slow first tap could stop or replace the
       // second one after it had already started playing.
-      if (_disposed || seq != _loadSeq) return;
+      if (_disposed || mySeq != _loadSeq) return;
       await _player.setUrl(resolved.url);
-      if (_disposed || seq != _loadSeq) return;
+      if (_disposed || mySeq != _loadSeq) return;
       _error = null;
       // Only publish the resolved track once the audio is actually loaded:
       // assigning before setUrl left _current pointing at a URL the player
       // never received, so a later play press replayed the previous track.
+      final pendingPos = _pendingResumePosition;
+      if (pendingPos != null) {
+        _pendingResumePosition = null;
+        try {
+          await _player.seek(pendingPos);
+        } catch (_) {}
+      }
+      if (_disposed || mySeq != _loadSeq) return;
       _current = resolved;
-      unawaited(_loadBeats(song));
       // New source: allow its completion to be handled once.
       _completedFor = null;
       if (autoPlay) unawaited(_player.play());
-      unawaited(_engine.recordPlay(song));
-      // Cache-on-play: keep a local copy so the track works offline later.
-      if (cacheOnPlay) {
-        unawaited(_engine.startDownload(song).catchError((_) => ''));
+      _schedulePersist();
+      if (!song.isLocal) {
+        unawaited(_loadBeats(song));
+        unawaited(_engine.recordPlay(song).catchError((_) {}));
+        // Cache-on-play: keep a local copy so the track works offline later.
+        if (cacheOnPlay) {
+          unawaited(_engine.startDownload(song).catchError((_) => ''));
+        }
+      } else {
+        unawaited(_beatSub?.cancel());
+        _beatSub = null;
+        _beatGrid = null;
+        pulse.value = 0;
       }
     } on EngineException catch (e) {
-      if (_disposed || seq != _loadSeq) return;
+      if (_disposed || mySeq != _loadSeq) return;
       // Do not auto-advance past a track that could not be resolved: silently
       // skipping is what made playback look like it ignored the song.
       _error = '这首歌暂时无法播放：${e.message}';
       await _releaseAudio();
     } catch (e) {
-      if (_disposed || seq != _loadSeq) return;
+      if (_disposed || mySeq != _loadSeq) return;
       _error = '播放失败: $e';
       await _releaseAudio();
     } finally {
-      if (seq == _loadSeq) {
+      if (mySeq == _loadSeq) {
         _resolving = false;
         _notify();
       }
@@ -342,31 +453,49 @@ class PlayerController extends ChangeNotifier {
   /// up ahead of whatever actually plays.
   /// Manual skip. The destination comes from the same rule function the automatic
   /// advance uses, so the two can never disagree.
-  Future<void> next() async => _advance(manual: true);
+  Future<void> next({bool manual = true}) async =>
+      _advance(manual: manual);
 
   Future<void> previous() async {
-    if (_queue.isEmpty || _advancing) return;
+    if (_queue.isEmpty || _advancing || _disposed) return;
     _advancing = true;
+    final seq = ++_loadSeq;
     try {
+      _clearDuckOnNewTrack();
       final target = decidePrevious(index: _index, length: _queue.length);
       if (target < 0) return;
       if (target == _index) {
         await _replayCurrent();
         return;
       }
-      _index = target;
-      await _loadCurrent(autoPlay: true);
+      if (_priorityCount > 0) {
+        _reorderPriorityAround(target);
+      } else {
+        _index = target;
+        _priorityCount = 0;
+      }
+      await _loadCurrent(autoPlay: true, seq: seq);
     } finally {
-      _advancing = false;
+      if (seq == _loadSeq) _advancing = false;
     }
   }
 
   /// Applies an advance decision. Guarded so a second tap cannot interleave with a
   /// resolve that is still in flight.
   Future<void> _advance({required bool manual}) async {
-    if (_queue.isEmpty || _advancing) return;
+    if (_queue.isEmpty || _advancing || _disposed) return;
     _advancing = true;
+    final seq = ++_loadSeq;
     try {
+      if (manual) _clearDuckOnNewTrack();
+      // Priority "play next" inserts always come first, even in single-loop or
+      // shuffle mode, and finish in the exact order they were requested.
+      if (_priorityCount > 0 && _index + 1 < _queue.length) {
+        _priorityCount--;
+        _index++;
+        await _loadCurrent(autoPlay: true, seq: seq);
+        return;
+      }
       final decision = decideAdvance(
         mode: _mode,
         index: _index,
@@ -381,10 +510,10 @@ class PlayerController extends ChangeNotifier {
           await _replayCurrent();
         case AdvanceAction.play:
           _index = decision.index;
-          await _loadCurrent(autoPlay: true);
+          await _loadCurrent(autoPlay: true, seq: seq);
       }
     } finally {
-      _advancing = false;
+      if (seq == _loadSeq) _advancing = false;
     }
   }
 
@@ -413,15 +542,162 @@ class PlayerController extends ChangeNotifier {
     await _loadCurrent(autoPlay: true);
   }
 
-  /// Inserts [song] right after the current track.
-  void playNext(Song song) {
-    if (_queue.isEmpty) {
-      _queue = [song];
+  /// Queues [song] to play next (FIFO).
+  ///
+  /// Tapping A then B queues A before B; further "play next" taps go behind
+  /// earlier priority requests, all ahead of the normal queue. [_priorityCount]
+  /// marks how many items immediately after [_index] are priority inserts, so
+  /// [_advance] consumes them before applying single-loop or shuffle rules.
+  void playNext(Song song) => playNextList([song]);
+
+  /// Queues a whole list (e.g. a playlist's tracks) to play right after any
+  /// already-queued priority inserts, preserving the list's internal order.
+  void playNextList(List<Song> songs) {
+    if (songs.isEmpty) return;
+    if (_queue.isEmpty || _index < 0 || currentSong == null) {
+      _clearDuckOnNewTrack();
+      _queue = List.of(songs);
       _index = 0;
-      _loadCurrent(autoPlay: true);
+      _priorityCount = 0;
+      unawaited(_loadCurrent(autoPlay: true));
+      _notify();
       return;
     }
-    _queue.insert(_index + 1, song);
+    final pos = (_index + 1 + _priorityCount).clamp(0, _queue.length);
+    _queue.insertAll(pos, songs);
+    _priorityCount += songs.length;
+    _schedulePersist();
+    _notify();
+  }
+
+  List<bool> _priorityFlags() {
+    final flags = List<bool>.filled(_queue.length, false, growable: true);
+    final end = (_index + _priorityCount).clamp(0, _queue.length - 1);
+    for (var i = _index + 1; i <= end; i++) {
+      flags[i] = true;
+    }
+    return flags;
+  }
+
+  /// Rebuilds the queue so [flags] items (other than the current track) sit in
+  /// their original FIFO order immediately after [_index].
+  void _normalizePriorityFlags(List<bool> flags) {
+    if (_queue.isEmpty) {
+      _index = -1;
+      _priorityCount = 0;
+      return;
+    }
+    _index = _index.clamp(0, _queue.length - 1);
+    final prio = <Song>[];
+    final rest = <Song>[];
+    var headCount = 0;
+    for (var i = 0; i < _queue.length; i++) {
+      if (i != _index && flags[i]) {
+        prio.add(_queue[i]);
+      } else {
+        rest.add(_queue[i]);
+        if (i < _index) headCount++;
+      }
+    }
+    rest.insertAll(headCount + 1, prio);
+    _queue = rest;
+    _index = headCount;
+    _priorityCount = prio.length;
+  }
+
+  /// Jumps to [targetOldIndex] while keeping still-unplayed priority inserts
+  /// adjacent to the new current track in their original FIFO order.
+  void _reorderPriorityAround(int targetOldIndex) {
+    if (_queue.isEmpty) {
+      _index = -1;
+      _priorityCount = 0;
+      return;
+    }
+    if (targetOldIndex < 0 || targetOldIndex >= _queue.length) {
+      _index = targetOldIndex.clamp(0, _queue.length - 1);
+      _normalizePriorityFlags(_priorityFlags());
+      return;
+    }
+    final flags = _priorityFlags();
+    flags[targetOldIndex] = false;
+    final targetSong = _queue[targetOldIndex];
+    final prio = <Song>[];
+    final rest = <Song>[];
+    var beforeCount = 0;
+    for (var i = 0; i < _queue.length; i++) {
+      if (i == targetOldIndex) continue;
+      if (flags[i]) {
+        prio.add(_queue[i]);
+      } else {
+        rest.add(_queue[i]);
+        if (i < targetOldIndex) beforeCount++;
+      }
+    }
+    _queue = [
+      ...rest.sublist(0, beforeCount),
+      targetSong,
+      ...prio,
+      ...rest.sublist(beforeCount),
+    ];
+    _index = beforeCount;
+    _priorityCount = prio.length;
+  }
+
+  /// Moves a queue row from [oldIndex] to [newIndex] (user drag-reorder).
+  void moveQueueItem(int oldIndex, int newIndex) {
+    if (oldIndex < 0 || oldIndex >= _queue.length) return;
+    if (newIndex < 0 || newIndex >= _queue.length || newIndex == oldIndex) return;
+    final flags = _priorityFlags();
+    final item = _queue.removeAt(oldIndex);
+    final itemFlag = flags.removeAt(oldIndex);
+    _queue.insert(newIndex, item);
+    flags.insert(newIndex, itemFlag);
+    if (_index == oldIndex) {
+      _index = newIndex;
+    } else if (oldIndex < _index && newIndex >= _index) {
+      _index--;
+    } else if (oldIndex > _index && newIndex <= _index) {
+      _index++;
+    }
+    _normalizePriorityFlags(flags);
+    _schedulePersist();
+    _notify();
+  }
+
+  /// Clears the queue. By default keeps the current song playing and drops all
+  /// upcoming tracks; with [keepCurrent] false stops and clears everything.
+  void clearQueue({bool keepCurrent = true}) {
+    final cur = currentSong;
+    if (!keepCurrent || cur == null) {
+      _clearToEmptyQueue();
+    } else {
+      _queue = [cur];
+      _index = 0;
+      _priorityCount = 0;
+      _schedulePersist();
+      _notify();
+    }
+  }
+
+  void _clearToEmptyQueue() {
+    ++_loadSeq;
+    _queue = [];
+    _index = -1;
+    _current = null;
+    _completedFor = null;
+    _priorityCount = 0;
+    _resolving = false;
+    _advancing = false;
+    _pendingResumePosition = null;
+    _error = null;
+    _persistDebounce?.cancel();
+    _persistDebounce = null;
+    unawaited(_beatSub?.cancel());
+    _beatSub = null;
+    _beatGrid = null;
+    pulse.value = 0;
+    unawaited(_player.stop());
+    _schedulePersist();
     _notify();
   }
 
@@ -441,12 +717,12 @@ class PlayerController extends ChangeNotifier {
   void removeFromQueue(int index) {
     if (index < 0 || index >= _queue.length) return;
     final removingCurrent = index == _index;
+    final wasPlaying = _player.playing;
+    final flags = _priorityFlags();
     _queue.removeAt(index);
+    flags.removeAt(index);
     if (_queue.isEmpty) {
-      _index = -1;
-      _current = null;
-      _player.stop();
-      _notify();
+      _clearToEmptyQueue();
       return;
     }
     if (index < _index) {
@@ -454,18 +730,208 @@ class PlayerController extends ChangeNotifier {
     } else if (removingCurrent) {
       // Keep the same position, which now holds the next track.
       _index = _index.clamp(0, _queue.length - 1);
-      _loadCurrent(autoPlay: _player.playing);
-      return;
     }
+    _normalizePriorityFlags(flags);
+    _schedulePersist();
     _notify();
+    if (removingCurrent) {
+      unawaited(_loadCurrent(autoPlay: wasPlaying));
+    }
   }
 
-  Future<void> seek(Duration d) => _player.seek(d);
+  Future<void> seek(Duration d) async {
+    await _player.seek(d);
+    _schedulePersist();
+  }
 
   Future<void> setSpeed(double v) => _player.setSpeed(v);
 
+  Future<void> _applyVolume(double nv) async {
+    _volume = nv;
+    await _player.setVolume(nv);
+    _notify();
+  }
+
   Future<void> setVolume(double v) async {
-    await _player.setVolume(v);
+    final nv = v.clamp(0.0, 1.0);
+    _muted = nv <= 0.001;
+    _volume = nv;
+    if (nv > 0.001) _volumeBeforeMute = nv;
+    if (_ducking) {
+      // User explicitly adjusted volume during ducking: keep their choice when
+      // the voice session ends instead of restoring the pre-duck volume.
+      _userOverrodeDuck = true;
+    }
+    await _player.setVolume(nv);
+    _notify();
+  }
+
+  /// Music volume ignoring temporary voice ducking (10% voice overlay).
+  double get unduckedVolume {
+    if (_muted) return 0.0;
+    if (_ducking) return _userOverrodeDuck ? _volume : _volumeBeforeDuck;
+    return _volume;
+  }
+
+  /// Mutes to 0 and restores the exact pre-mute volume on next toggle.
+  Future<void> toggleMute() => setMuted(!_muted && unduckedVolume > 0.001);
+
+  /// Explicit mute/unmute that stays correct even while voice has ducked music.
+  Future<void> setMuted(bool muted) async {
+    if (muted) {
+      final cur = _muted ? _volumeBeforeMute : unduckedVolume;
+      if (cur > 0.001) _volumeBeforeMute = cur;
+      _muted = true;
+      await _applyVolume(0);
+    } else {
+      _muted = false;
+      final target = _volumeBeforeMute > 0.01 ? _volumeBeforeMute : 0.8;
+      if (_ducking) {
+        _volumeBeforeDuck = target;
+        _userOverrodeDuck = false;
+      }
+      await _applyVolume(target);
+    }
+  }
+
+  /// Temporarily lowers music volume for voice listening/TTS (default 10%).
+  /// Keeps [_volumeBeforeMute] intact and remembers the prior volume.
+  Future<void> duckVolume([double level = 0.1]) async {
+    if (!_ducking) {
+      _volumeBeforeDuck = _volume > 0.001 ? _volume : _volumeBeforeMute;
+      _ducking = true;
+      _userOverrodeDuck = false;
+    }
+    _volume = _muted ? 0.0 : level.clamp(0.0, 1.0);
+    await _player.setVolume(_volume);
+    _notify();
+  }
+
+  /// Restores pre-duck volume unless the user manually set a new volume.
+  /// Safe to call repeatedly; user mute always survives duck release.
+  Future<void> restoreDuckVolume() async {
+    if (!_ducking) return;
+    final prevOverride = _userOverrodeDuck;
+    _ducking = false;
+    _userOverrodeDuck = false;
+    if (_muted) {
+      await _applyVolume(0);
+      return;
+    }
+    final target = prevOverride ? _volume : _volumeBeforeDuck;
+    await _applyVolume(target.clamp(0.0, 1.0));
+  }
+
+  bool get isDucking => _ducking;
+
+  void _clearDuckOnNewTrack() {
+    if (!_ducking) return;
+    _ducking = false;
+    _userOverrodeDuck = false;
+    _volume = _muted ? 0.0 : _volumeBeforeDuck.clamp(0.05, 1.0);
+    unawaited(_player.setVolume(_volume));
+  }
+
+  // ---- queue persistence ----
+
+  /// Enables disk persistence and restores a saved queue (paused at saved
+  /// position) if nothing has been played yet. Only called by the app shell.
+  Future<void> enablePersistence({bool autoRestore = true}) async {
+    persistenceEnabled = true;
+    if (autoRestore) await restoreSavedQueue();
+  }
+
+  /// Starts a lightweight periodic position save (every 5s while playing).
+  /// Started by app State, never in constructor; cancelled in [dispose].
+  void startPositionPersistence({
+    Duration interval = const Duration(seconds: 5),
+  }) {
+    if (!persistenceEnabled || _disposed) return;
+    _positionPersistTimer?.cancel();
+    _positionPersistTimer = Timer.periodic(interval, (_) {
+      if (_player.playing) unawaited(persistNow());
+    });
+  }
+
+  void stopPositionPersistence() {
+    _positionPersistTimer?.cancel();
+    _positionPersistTimer = null;
+  }
+
+  void _schedulePersist() {
+    if (!persistenceEnabled || _disposed) return;
+    _persistDebounce?.cancel();
+    _persistDebounce = Timer(const Duration(milliseconds: 600), () {
+      unawaited(persistNow());
+    });
+  }
+
+  Future<void> persistNow() async {
+    if (!persistenceEnabled || _disposed) return;
+    try {
+      final p = await SharedPreferences.getInstance();
+      await p.setString(
+          _kQueueKey, jsonEncode(_queue.map((s) => s.toJson()).toList()));
+      await p.setInt(_kIndexKey, _index);
+      // While a new track is resolving, _player still holds the previous song's
+      // progress: persisting that would resume the new song at a wrong offset.
+      final ms = _resolving ? 0 : _player.position.inMilliseconds;
+      await p.setInt(_kPosKey, ms < 0 ? 0 : ms);
+      await p.setString(_kModeKey, _mode.name);
+    } catch (_) {}
+  }
+
+  /// Restores the saved queue paused at its saved progress. Never auto-plays.
+  Future<bool> restoreSavedQueue() async {
+    if (!persistenceEnabled || _disposed || _hasRestoredQueue) return false;
+    _hasRestoredQueue = true;
+    try {
+      final p = await SharedPreferences.getInstance();
+      final raw = p.getString(_kQueueKey);
+      if (raw == null || raw.isEmpty) return false;
+      final decoded = jsonDecode(raw);
+      if (decoded is! List || decoded.isEmpty) return false;
+      if (_queue.isNotEmpty) return false; // user already started playback
+      final songs = <Song>[];
+      for (final e in decoded) {
+        if (e is Map) songs.add(Song.fromJson(e.cast<String, dynamic>()));
+      }
+      if (songs.isEmpty) return false;
+      final idx = (p.getInt(_kIndexKey) ?? 0).clamp(0, songs.length - 1);
+      final posMs = (p.getInt(_kPosKey) ?? 0).clamp(0, 24 * 3600 * 1000);
+      final modeName = p.getString(_kModeKey) ?? '';
+      _mode = PlayMode.values.firstWhere((m) => m.name == modeName,
+          orElse: () => PlayMode.sequential);
+      _applyMode();
+      _queue = List<Song>.of(songs, growable: true);
+      _index = idx;
+      _priorityCount = 0;
+      _pendingResumePosition = Duration(milliseconds: posMs);
+      await _loadCurrent(autoPlay: false);
+      _notify();
+      return currentSong != null;
+    } catch (e) {
+      debugPrint('[player] restore queue failed: $e');
+      return false;
+    }
+  }
+
+  /// Resumes the restored queue from its saved position.
+  Future<void> resumeSaved() async {
+    if (currentSong == null) {
+      await restoreSavedQueue();
+      if (currentSong == null) return;
+    }
+    _clearDuckOnNewTrack();
+    if (_current == null) {
+      if (_pendingResumePosition != null) {
+        await _loadCurrent(autoPlay: true);
+        return;
+      }
+      await _loadCurrent(autoPlay: true);
+    } else if (!_player.playing) {
+      unawaited(_player.play());
+    }
     _notify();
   }
 
@@ -512,6 +978,8 @@ class PlayerController extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    _persistDebounce?.cancel();
+    _positionPersistTimer?.cancel();
     unawaited(_beatSub?.cancel() ?? Future<void>.value());
     pulse.dispose();
     for (final sub in _playerSubs) {

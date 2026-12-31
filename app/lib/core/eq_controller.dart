@@ -41,7 +41,7 @@ class EqController extends ChangeNotifier {
       !kIsWeb && (Platform.isWindows || Platform.isLinux || Platform.isMacOS);
   bool get enabled => _enabled;
   String? get error => _error;
-  String get backendLabel => _androidEq != null ? 'Android 原生均衡器' : 'libmpv 音频滤镜';
+  String get backendLabel => _androidEq != null ? '系统原生音效引擎' : '桌面音效处理引擎';
 
   /// Bands in display order.
   List<EqBand> get bands {

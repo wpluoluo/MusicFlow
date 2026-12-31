@@ -40,7 +40,7 @@ class _DesktopShellState extends State<DesktopShell> {
         pane: PaneKind.recent),
     _NavItem(Icons.leaderboard_outlined, Icons.leaderboard_rounded, '排行榜',
         section: 2),
-    _NavItem(Icons.library_music_outlined, Icons.library_music_rounded, '音乐库',
+    _NavItem(Icons.library_music_outlined, Icons.library_music_rounded, '我的音乐',
         section: 3),
   ];
 
@@ -187,7 +187,7 @@ class _Sidebar extends StatelessWidget {
               onTap: () {
                 final p = items[i].pane;
                 if (p != null) {
-                  nav.open(PaneEntry(kind: p, title: items[i].label));
+                  nav.openRoot(PaneEntry(kind: p, title: items[i].label));
                 } else if (items[i].section != null) {
                   onSelect(items[i].section!);
                 }
@@ -358,7 +358,7 @@ class _PlaylistTileState extends State<_PlaylistTile> {
       child: InkWell(
         borderRadius: BorderRadius.circular(9),
         onTap: () {
-          context.read<DesktopNav>().open(
+          context.read<DesktopNav>().openRoot(
             PaneEntry(
               kind: PaneKind.localList,
               title: p.name,
@@ -655,7 +655,7 @@ class _TopSearchBar extends StatefulWidget {
 
 class _TopSearchBarState extends State<_TopSearchBar> {
   final _ctrl = TextEditingController();
-  final _focus = FocusNode();
+  late final FocusNode _focus;
   bool _focused = false;
 
   /// Last query pushed into the controller, to avoid clobbering typing.
@@ -664,9 +664,12 @@ class _TopSearchBarState extends State<_TopSearchBar> {
   @override
   void initState() {
     super.initState();
-    _focus.addListener(() {
-      if (mounted) setState(() => _focused = _focus.hasFocus);
-    });
+    _focus = context.read<DesktopNav>().searchFocusNode;
+    _focus.addListener(_onFocusChange);
+  }
+
+  void _onFocusChange() {
+    if (mounted) setState(() => _focused = _focus.hasFocus);
   }
 
   @override
@@ -684,7 +687,7 @@ class _TopSearchBarState extends State<_TopSearchBar> {
   @override
   void dispose() {
     _ctrl.dispose();
-    _focus.dispose();
+    _focus.removeListener(_onFocusChange);
     super.dispose();
   }
 
@@ -692,7 +695,12 @@ class _TopSearchBarState extends State<_TopSearchBar> {
     final q = _ctrl.text.trim();
     if (q.isEmpty) return;
     final nav = context.read<DesktopNav>();
-    final entry = PaneEntry(kind: PaneKind.search, title: q, query: q);
+    final entry = PaneEntry(
+      kind: PaneKind.search,
+      title: q,
+      query: q,
+      searchMode: nav.lastSearchMode,
+    );
     // Replacing an open search pane keeps the back stack one level deep no
     // matter how many queries are run.
     if (nav.current?.kind == PaneKind.search) {

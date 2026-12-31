@@ -1,6 +1,9 @@
 import 'package:flutter/material.dart';
 import 'package:window_manager/window_manager.dart';
 
+import 'package:provider/provider.dart';
+
+import '../../core/player_controller.dart';
 import 'app_logo.dart';
 import 'update_banner.dart';
 
@@ -17,6 +20,17 @@ class WindowTitleBar extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
+    String effectiveTitle = title;
+    if (title == 'MusicFlow') {
+      try {
+        final song = context.watch<PlayerController>().currentSong;
+        if (song != null && song.name.isNotEmpty) {
+          effectiveTitle = song.artist.isNotEmpty
+              ? '${song.name} - ${song.artist}'
+              : song.name;
+        }
+      } catch (_) {}
+    }
     return GestureDetector(
       behavior: HitTestBehavior.opaque,
       onPanStart: (_) => windowManager.startDragging(),
@@ -34,17 +48,23 @@ class WindowTitleBar extends StatelessWidget {
             const SizedBox(width: 14),
             const AppLogo(size: 16, radius: 4),
             const SizedBox(width: 8),
-            Text(
-              title,
-              style: TextStyle(
-                fontSize: 11.5,
-                letterSpacing: 0.3,
-                fontWeight: FontWeight.w600,
-                color: scheme.onSurface.withValues(alpha: 0.32),
-                decoration: TextDecoration.none,
+            Expanded(
+              child: Padding(
+                padding: const EdgeInsets.only(right: 8),
+                child: Text(
+                  effectiveTitle,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 11.5,
+                    letterSpacing: 0.3,
+                    fontWeight: FontWeight.w600,
+                    color: scheme.onSurface.withValues(alpha: 0.32),
+                    decoration: TextDecoration.none,
+                  ),
+                ),
               ),
             ),
-            const Spacer(),
             // Downloaded updates are offered here, in chrome that stays
             // visible on every page, instead of a modal at startup.
             const DesktopUpdatePill(),

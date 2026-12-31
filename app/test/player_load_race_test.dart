@@ -209,4 +209,115 @@ void main() {
     expect(player.playing, isTrue);
     expect(pc.currentSong?.name, 'B');
   });
+
+  test('慢解析在途时 clearQueue(keepCurrent: false) 作废解析且不播放', () async {
+    final engine = _ManualEngine();
+    final player = _FakePlayer();
+    final pc = PlayerController(engine, player: player);
+    addTearDown(pc.dispose);
+
+    final a = _song('A');
+    final load = pc.playQueue([a], 0);
+    pc.clearQueue(keepCurrent: false);
+
+    engine.complete(a);
+    await load;
+    await Future<void>.delayed(Duration.zero);
+
+    expect(pc.queue, isEmpty);
+    expect(pc.currentSong, isNull);
+    expect(pc.loading, isFalse);
+    expect(player.lastUrl, isNull, reason: '已清空的队列不能再 setUrl');
+    expect(player.playing, isFalse);
+  });
+
+  test('慢解析在途时删光最后一首或 playQueue([]) 均作废解析且不播放', () async {
+    final engine = _ManualEngine();
+    final player = _FakePlayer();
+    final pc = PlayerController(engine, player: player);
+    addTearDown(pc.dispose);
+
+    final a = _song('A');
+    final load1 = pc.playSong(a);
+    pc.removeFromQueue(0);
+    engine.complete(a);
+    await load1;
+    expect(pc.queue, isEmpty);
+    expect(pc.currentSong, isNull);
+    expect(player.lastUrl, isNull);
+    expect(player.playing, isFalse);
+
+    final b = _song('B');
+    final load2 = pc.playSong(b);
+    await pc.playQueue(const [], 0);
+    engine.complete(b);
+    await load2;
+    await Future<void>.delayed(Duration.zero);
+    expect(pc.queue, isEmpty);
+    expect(pc.currentSong, isNull);
+    expect(player.lastUrl, isNull);
+    expect(player.playing, isFalse);
+  });
+
+  test('clearQueue 清空在途解析时同时停止原本正在播放的旧歌', () async {
+    final engine = _ManualEngine();
+    final player = _FakePlayer();
+    final pc = PlayerController(engine, player: player);
+    addTearDown(pc.dispose);
+
+    final a = _song('A');
+    final b = _song('B');
+    final first = pc.playSong(a);
+    engine.complete(a);
+    await first;
+    expect(player.playing, isTrue);
+
+    final second = pc.playSong(b);
+    pc.clearQueue(keepCurrent: false);
+    engine.complete(b);
+    await second;
+    await Future<void>.delayed(Duration.zero);
+
+    expect(pc.currentSong, isNull);
+    expect(player.lastUrl, contains('A'), reason: '迟到的 B 不能写入播放器');
+    expect(player.playing, isFalse, reason: 'clearQueue(false) 必须停止旧歌');
+  });
+
+  test('next 慢解析期间 playAt 不丢点击，旧任务不破坏新任务状态', () async {
+    final engine = _ManualEngine();
+    final player = _FakePlayer();
+    final pc = PlayerController(engine, player: player);
+    addTearDown(pc.dispose);
+
+    final songs = [for (var i = 0; i < 7; i++) _song('s$i')];
+    final first = pc.playQueue(songs, 0);
+    engine.complete(songs[0]);
+    await first;
+    expect(pc.currentSong?.name, 's0');
+
+    final nextF = pc.next();
+    expect(pc.loading, isTrue);
+
+    final tapF = pc.playAt(5);
+    engine.complete(songs[5]);
+    await tapF;
+    expect(pc.currentSong?.name, 's5');
+    expect(player.lastUrl, contains('s5'));
+    expect(pc.audioRunning, isTrue);
+
+    // Late resolve of s1 finishes: discarded without touching new flags.
+    engine.complete(songs[1]);
+    await nextF;
+    await Future<void>.delayed(Duration.zero);
+    expect(pc.currentSong?.name, 's5');
+    expect(player.lastUrl, contains('s5'));
+    expect(pc.audioRunning, isTrue);
+    expect(pc.loading, isFalse);
+
+    // _advancing must have been cleaned up by playAt: previous still works.
+    final prevF = pc.previous();
+    engine.complete(songs[4]);
+    await prevF;
+    expect(pc.currentSong?.name, 's4');
+  });
 }

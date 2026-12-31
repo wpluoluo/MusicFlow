@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../../core/desktop_nav.dart';
 import '../../core/settings_store.dart';
 
 import '../../core/engine_client.dart';
@@ -11,18 +12,21 @@ import '../../core/models.dart';
 import '../../core/player_controller.dart';
 import '../widgets/song_actions.dart';
 import '../widgets/song_tile.dart';
+import '../nav_actions.dart';
 
 class SearchScreen extends StatefulWidget {
   const SearchScreen({
     super.key,
     this.standalone = false,
     this.initialQuery,
+    this.initialMode = 0,
     this.showTitle = true,
     this.embedded = false,
     this.hideField = false,
   });
   final bool standalone;
   final String? initialQuery;
+  final int initialMode;
 
   /// The desktop shell already renders a page title area; hide the duplicate.
   final bool showTitle;
@@ -97,6 +101,7 @@ class _SearchScreenState extends State<SearchScreen> {
   @override
   void initState() {
     super.initState();
+    _mode = widget.initialMode.clamp(0, 3);
     if (widget.initialQuery != null) {
       _ctrl.text = widget.initialQuery!;
       WidgetsBinding.instance.addPostFrameCallback((_) => _doSearch());
@@ -111,6 +116,12 @@ class _SearchScreenState extends State<SearchScreen> {
     // A second search reuses this State, so the initial-only search in
     // initState never fires again and the list looked stale.
     final q = widget.initialQuery;
+    if (widget.initialMode != old.initialMode &&
+        widget.initialMode != _mode) {
+      _mode = widget.initialMode.clamp(0, 3);
+      _syncModeToNav(_mode);
+      if (_searched) _doSearch(guard: false);
+    }
     if (q != null && q != old.initialQuery) {
       _ctrl.text = q;
       _runSearch(q);
@@ -356,7 +367,7 @@ class _SearchScreenState extends State<SearchScreen> {
                           onPressed: () => setState(() => _ctrl.clear()),
                         )),
               filled: true,
-              fillColor: Colors.white.withValues(alpha: 0.06),
+              fillColor: Theme.of(context).colorScheme.onSurface.withValues(alpha: 0.06),
               contentPadding: const EdgeInsets.symmetric(vertical: 14),
               border: OutlineInputBorder(
                 borderRadius: BorderRadius.circular(16),
@@ -381,7 +392,7 @@ class _SearchScreenState extends State<SearchScreen> {
               child: Text(_summary,
                   style: TextStyle(
                       fontSize: 11.5,
-                      color: Colors.white.withValues(alpha: 0.4))),
+                      color: Theme.of(context).colorScheme.onSurface.withValues(alpha: 0.4))),
             ),
         ],
       ),
@@ -389,13 +400,21 @@ class _SearchScreenState extends State<SearchScreen> {
   }
 
   /// Mode chip for the result-kind row.
+  void _syncModeToNav(int value) {
+    try {
+      context.read<DesktopNav>().updateTopSearchMode(value);
+    } catch (_) {}
+  }
+
   Widget _modeChip(String label, int value) {
+    final scheme = Theme.of(context).colorScheme;
     final active = _mode == value;
-    final primary = Theme.of(context).colorScheme.primary;
+    final primary = scheme.primary;
     return GestureDetector(
       onTap: () {
         if (_mode == value) return;
         setState(() => _mode = value);
+        _syncModeToNav(value);
         // Every mode is a different query, so switching re-runs the search
         // instead of re-filtering what is already on screen. Not guarded: the
         // category has already changed on screen, so this search must run.
@@ -404,14 +423,14 @@ class _SearchScreenState extends State<SearchScreen> {
       child: Container(
         padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
         decoration: BoxDecoration(
-          color: active ? primary.withValues(alpha: 0.2) : Colors.white.withValues(alpha: 0.05),
+          color: active ? primary.withValues(alpha: 0.2) : Theme.of(context).colorScheme.onSurface.withValues(alpha: 0.05),
           borderRadius: BorderRadius.circular(20),
         ),
         child: Text(label,
             style: TextStyle(
                 fontSize: 12.5,
                 fontWeight: FontWeight.w600,
-                color: active ? primary : Colors.white.withValues(alpha: 0.6))),
+                color: active ? primary : Theme.of(context).colorScheme.onSurface.withValues(alpha: 0.6))),
       ),
     );
   }
@@ -426,7 +445,7 @@ class _SearchScreenState extends State<SearchScreen> {
           mainAxisSize: MainAxisSize.min,
           children: [
             const SizedBox(height: 48),
-            const Icon(Icons.cloud_off, size: 48, color: Colors.white24),
+            Icon(Icons.cloud_off, size: 48, color: Theme.of(context).colorScheme.onSurface.withValues(alpha: 0.25)),
             const SizedBox(height: 12),
             Text(_error!, textAlign: TextAlign.center),
             const SizedBox(height: 16),
@@ -457,7 +476,7 @@ class _SearchScreenState extends State<SearchScreen> {
       case 3:
         return _artistList();
     }
-    if (_songs.isEmpty) return const Center(child: Text('没有找到歌曲', style: TextStyle(color: Colors.white38)));
+    if (_songs.isEmpty) return Center(child: Text('没有找到歌曲', style: TextStyle(color: Theme.of(context).colorScheme.onSurface.withValues(alpha: 0.5))));
     final player = context.watch<PlayerController>();
     return NotificationListener<ScrollNotification>(
       // Paging is driven by the scroll position rather than a button: the next
@@ -490,10 +509,10 @@ class _SearchScreenState extends State<SearchScreen> {
           final s = _songs[i];
           return SongTile(
             song: s,
-            highlighted: player.currentSong?.key == s.key,
-            // The visible list becomes the queue, so next/previous follow what
-            // the user is actually looking at.
-            onTap: () => player.playSong(s, context: _songs),
+            highlighted: player.currentSong?.sameTrack(s) ?? false,
+            onTap: () => (player.currentSong?.sameTrack(s) ?? false)
+                ? player.toggle()
+                : player.playSong(s, context: _songs),
             onShowActions: (rect) => _showActions(s, rect),
           );
         },
@@ -502,8 +521,9 @@ class _SearchScreenState extends State<SearchScreen> {
   }
 
   Widget _playlistList() {
+    final scheme = Theme.of(context).colorScheme;
     if (_playlists.isEmpty) {
-      return const Center(child: Text('没有找到歌单', style: TextStyle(color: Colors.white38)));
+      return Center(child: Text('没有找到歌单', style: TextStyle(color: scheme.onSurface.withValues(alpha: 0.5))));
     }
     return ListView.builder(
       padding: EdgeInsets.fromLTRB(
@@ -514,16 +534,17 @@ class _SearchScreenState extends State<SearchScreen> {
         return _collectionTile(
           p,
           placeholderIcon: Icons.queue_music,
-          emptyMessage: '歌单为空或读取失败',
-          load: (engine) => engine.playlistSongs(p.source, p.id),
+          onTap: () => openPlaylist(context,
+              source: p.source, id: p.id, name: p.name, cover: p.cover),
         );
       },
     );
   }
 
   Widget _albumList() {
+    final scheme = Theme.of(context).colorScheme;
     if (_albums.isEmpty) {
-      return const Center(child: Text('没有找到专辑', style: TextStyle(color: Colors.white38)));
+      return Center(child: Text('没有找到专辑', style: TextStyle(color: scheme.onSurface.withValues(alpha: 0.5))));
     }
     return ListView.builder(
       padding: EdgeInsets.fromLTRB(
@@ -534,21 +555,21 @@ class _SearchScreenState extends State<SearchScreen> {
         return _collectionTile(
           p,
           placeholderIcon: Icons.album_outlined,
-          emptyMessage: '专辑为空或读取失败',
-          load: (engine) => engine.albumSongs(p.source, p.id),
+          onTap: () => openAlbum(context,
+              source: p.source, id: p.id, name: p.name, cover: p.cover),
         );
       },
     );
   }
 
-  /// Shared row for playlist and album results: artwork, name, source + count,
-  /// and a tap that replaces the list with that collection's tracks.
+  /// Shared row for playlist and album results: taps push a detail page (pane
+  /// on desktop) so returning restores the exact query and category chip.
   Widget _collectionTile(
     Playlist p, {
     required IconData placeholderIcon,
-    required String emptyMessage,
-    required Future<List<Song>> Function(EngineClient) load,
+    required VoidCallback onTap,
   }) {
+    final scheme = Theme.of(context).colorScheme;
     return ListTile(
       leading: ClipRRect(
         borderRadius: BorderRadius.circular(8),
@@ -556,39 +577,25 @@ class _SearchScreenState extends State<SearchScreen> {
           width: 48,
           height: 48,
           child: p.cover.isEmpty
-              ? Container(color: Colors.white10, child: Icon(placeholderIcon, size: 20))
+              ? Container(
+                  color: scheme.onSurface.withValues(alpha: 0.07),
+                  child: Icon(placeholderIcon, size: 20))
               : Image.network(p.cover, fit: BoxFit.cover,
-                  errorBuilder: (_, __, ___) => Container(color: Colors.white10)),
+                  errorBuilder: (_, __, ___) => Container(
+                      color: scheme.onSurface.withValues(alpha: 0.07))),
         ),
       ),
       title: Text(p.name, maxLines: 1, overflow: TextOverflow.ellipsis),
       subtitle: Text('${p.source} · ${p.trackCount} 首',
-          style: TextStyle(fontSize: 11.5, color: Colors.white.withValues(alpha: 0.45))),
-      onTap: () async {
-        final songs = await load(context.read<EngineClient>());
-        if (!mounted) return;
-        if (songs.isEmpty) {
-          ScaffoldMessenger.of(context).showSnackBar(
-              SnackBar(content: Text(emptyMessage)));
-          return;
-        }
-        setState(() {
-          _songs = songs;
-          _mode = 0;
-          _summary = '${p.name} · ${songs.length} 首';
-          // These rows are the whole collection, not a page of a search: stop
-          // paging, or scrolling would append unrelated search results to it.
-          _hasMore = false;
-          _page = 1;
-          _query = '';
-        });
-      },
+          style: TextStyle(fontSize: 11.5, color: scheme.onSurface.withValues(alpha: 0.55))),
+      onTap: onTap,
     );
   }
 
   Widget _artistList() {
+    final scheme = Theme.of(context).colorScheme;
     if (_artists.isEmpty) {
-      return const Center(child: Text('没有找到歌手', style: TextStyle(color: Colors.white38)));
+      return Center(child: Text('没有找到歌手', style: TextStyle(color: scheme.onSurface.withValues(alpha: 0.5))));
     }
     return ListView.builder(
       padding: EdgeInsets.fromLTRB(
@@ -609,50 +616,19 @@ class _SearchScreenState extends State<SearchScreen> {
               height: 48,
               child: a.cover.isEmpty
                   ? Container(
-                      color: Colors.white10,
+                      color: Theme.of(context).colorScheme.onSurface.withValues(alpha: 0.07),
                       child: const Icon(Icons.person_outline, size: 22))
                   : Image.network(a.cover, fit: BoxFit.cover,
-                      errorBuilder: (_, __, ___) => Container(color: Colors.white10)),
+                      errorBuilder: (_, __, ___) => Container(color: Theme.of(context).colorScheme.onSurface.withValues(alpha: 0.07))),
             ),
           ),
           title: Text(a.name, maxLines: 1, overflow: TextOverflow.ellipsis),
           subtitle: Text(sub,
-              style: TextStyle(fontSize: 11.5, color: Colors.white.withValues(alpha: 0.45))),
-          onTap: () => _openArtist(a),
+              style: TextStyle(fontSize: 11.5, color: Theme.of(context).colorScheme.onSurface.withValues(alpha: 0.45))),
+          onTap: () => openArtistModel(context, a),
         );
       },
     );
-  }
-
-  /// Loads an artist's songs, trying each platform they were found on until one
-  /// returns a catalogue: not every platform exposes songs for every artist id.
-  Future<void> _openArtist(Artist a) async {
-    final engine = context.read<EngineClient>();
-    List<Song> songs = const [];
-    for (final ref in a.allRefs) {
-      try {
-        songs = await engine.artistSongs(ref.source, ref.id, name: a.name);
-      } catch (_) {
-        songs = const [];
-      }
-      if (songs.isNotEmpty) break;
-    }
-    if (!mounted) return;
-    if (songs.isEmpty) {
-      ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('没有读取到这位歌手的歌曲')));
-      return;
-    }
-    setState(() {
-      _songs = songs;
-      _mode = 0;
-      _summary = '${a.name} · ${songs.length} 首';
-      // An artist's catalogue is not a search page: paging would append rows
-      // for whatever keyword happens to be in the box.
-      _hasMore = false;
-      _page = 1;
-      _query = '';
-    });
   }
 
   Widget _suggestionsView() {
@@ -718,7 +694,7 @@ class _SearchScreenState extends State<SearchScreen> {
           ],
           Text('大家都在搜',
               style: TextStyle(
-                  fontSize: 13, color: Colors.white.withValues(alpha: 0.45), fontWeight: FontWeight.w600)),
+                  fontSize: 13, color: Theme.of(context).colorScheme.onSurface.withValues(alpha: 0.45), fontWeight: FontWeight.w600)),
           const SizedBox(height: 12),
           Wrap(
             spacing: 8,
@@ -733,7 +709,7 @@ class _SearchScreenState extends State<SearchScreen> {
                   child: Container(
                     padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
                     decoration: BoxDecoration(
-                      color: Colors.white.withValues(alpha: 0.06),
+                      color: Theme.of(context).colorScheme.onSurface.withValues(alpha: 0.06),
                       borderRadius: BorderRadius.circular(16),
                     ),
                     child: Text(k, style: const TextStyle(fontSize: 12.5)),
@@ -763,7 +739,7 @@ class _SkeletonTile extends StatelessWidget {
             width: 48,
             height: 48,
             decoration: BoxDecoration(
-              color: Colors.white.withValues(alpha: 0.06),
+              color: Theme.of(context).colorScheme.onSurface.withValues(alpha: 0.06),
               borderRadius: BorderRadius.circular(10),
             ),
           ),
@@ -772,9 +748,9 @@ class _SkeletonTile extends StatelessWidget {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Container(height: 12, width: 160, color: Colors.white.withValues(alpha: 0.07)),
+                Container(height: 12, width: 160, color: Theme.of(context).colorScheme.onSurface.withValues(alpha: 0.07)),
                 const SizedBox(height: 8),
-                Container(height: 10, width: 100, color: Colors.white.withValues(alpha: 0.05)),
+                Container(height: 10, width: 100, color: Theme.of(context).colorScheme.onSurface.withValues(alpha: 0.05)),
               ],
             ),
           ),

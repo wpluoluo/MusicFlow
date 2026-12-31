@@ -255,7 +255,7 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Text(greet,
-              style: TextStyle(fontSize: 13, color: scheme.onSurface.withValues(alpha: 0.45))),
+              style: TextStyle(fontSize: 13, color: scheme.onSurface.withValues(alpha: 0.62))),
           const SizedBox(height: 4),
           Row(
             children: [
@@ -273,7 +273,7 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
                 icon: const Icon(Icons.directions_car_rounded, size: 24),
               ),
               IconButton(
-                tooltip: '我的',
+                tooltip: '我的音乐',
                 onPressed: () {
                   if (isDesktopLayout(context)) {
                     context.read<DesktopNav>().selectSection(3);
@@ -575,7 +575,7 @@ class _DiscoverScreenState extends State<DiscoverScreen> {
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            const Icon(Icons.cloud_off, size: 46, color: Colors.white24),
+            Icon(Icons.cloud_off, size: 46, color: Theme.of(context).colorScheme.onSurface.withValues(alpha: 0.28)),
             const SizedBox(height: 12),
             Text(_error!,
                 textAlign: TextAlign.center,

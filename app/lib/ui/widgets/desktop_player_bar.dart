@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:ui' show ImageFilter;
+import 'package:flutter/gestures.dart';
 
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
@@ -11,6 +12,7 @@ import '../../core/player_controller.dart';
 import '../responsive.dart';
 import '../screens/equalizer_screen.dart';
 import '../screens/now_playing_screen.dart';
+import '../nav_actions.dart';
 import 'anchored_button.dart';
 import 'artwork.dart';
 import 'rhythm_pulse.dart';
@@ -83,7 +85,7 @@ class DesktopPlayerBar extends StatelessWidget {
                           ),
                           borderRadius: BorderRadius.circular(_radius),
                           border: Border.all(
-                            color: Colors.white.withValues(alpha: 0.16),
+                            color: scheme.onSurface.withValues(alpha: 0.14),
                           ),
                         ),
                       ),
@@ -582,13 +584,26 @@ class _Track extends StatelessWidget {
   final PlayerController p;
   final ColorScheme scheme;
 
+  void _openEmbeddedNowPlaying(BuildContext context) {
+    if (isDesktopLayout(context)) {
+      try {
+        context.read<DesktopNav>().open(
+            const PaneEntry(kind: PaneKind.nowPlaying, title: '正在播放'));
+        return;
+      } catch (_) {}
+    }
+    _openPlayer(context);
+  }
+
   @override
   Widget build(BuildContext context) {
     final song = p.currentSong!;
     return Row(
       children: [
-        GestureDetector(
-          onTap: () => _openPlayer(context),
+        Tooltip(
+          message: '打开正在播放（内嵌）',
+          child: GestureDetector(
+          onTap: () => _openEmbeddedNowPlaying(context),
           child: MouseRegion(
             cursor: SystemMouseCursors.click,
             child: Artwork(
@@ -601,9 +616,15 @@ class _Track extends StatelessWidget {
               playing: p.playing,
             ),
           ),
+          ),
         ),
         const SizedBox(width: 13),
         Expanded(
+          child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTap: () => _openEmbeddedNowPlaying(context),
+          child: MouseRegion(
+          cursor: SystemMouseCursors.click,
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             mainAxisAlignment: MainAxisAlignment.center,
@@ -640,10 +661,12 @@ class _Track extends StatelessWidget {
                   overflow: TextOverflow.ellipsis,
                   style: TextStyle(
                     fontSize: 11,
-                    color: scheme.onSurface.withValues(alpha: 0.52),
+                    color: scheme.onSurface.withValues(alpha: 0.58),
                     decoration: TextDecoration.none,
                   )),
             ],
+          ),
+          ),
           ),
         ),
       ],
@@ -764,7 +787,15 @@ class _UtilitiesState extends State<_Utilities> {
                       entry.remove();
                       _openEq(context);
                     }),
-                    _menuItem(Icons.fullscreen_rounded, '全屏播放页', () {
+                    _menuItem(Icons.my_location_rounded, '定位到正在播放', () {
+                      entry.remove();
+                      locateCurrentTrack(context);
+                    }),
+                    _menuItem(Icons.directions_car_rounded, '车载模式', () {
+                      entry.remove();
+                      openCarMode(context);
+                    }),
+                    _menuItem(Icons.fullscreen_rounded, '全屏沉浸', () {
                       entry.remove();
                       _openPlayer(context);
                     }),
@@ -966,29 +997,41 @@ class _UtilitiesState extends State<_Utilities> {
   /// The slider is inserted into the app Overlay rather than drawn inline: the
   /// player bar sits at the bottom of the window, so a popover anchored inside
   /// it would be clipped by the bar's own bounds.
+  void _wheelVolume(PointerSignalEvent event) {
+    if (event is! PointerScrollEvent) return;
+    final step = event.scrollDelta.dy < 0 ? 0.05 : -0.05;
+    p.setVolume((p.volume + step).clamp(0.0, 1.0));
+  }
+
   Widget _volume() {
-    return StreamBuilder<double>(
-      stream: p.player.volumeStream,
-      builder: (context, snap) {
-        final v = (snap.data ?? 1.0).clamp(0.0, 1.0);
+    return ListenableBuilder(
+      listenable: p,
+      builder: (context, _) {
+        final v = p.volume.clamp(0.0, 1.0);
         return MouseRegion(
           onEnter: (_) => _openVolume(context, v),
           onExit: (_) => _scheduleVolumeClose(),
-          child: InkResponse(
-            onTap: () => p.setVolume(v > 0 ? 0 : 1),
-            radius: 16,
-            child: Padding(
-              padding: const EdgeInsets.all(6),
-              child: Icon(
-                v == 0
-                    ? Icons.volume_off_rounded
-                    : v < 0.5
-                        ? Icons.volume_down_rounded
-                        : Icons.volume_up_rounded,
-                size: 17,
-                color: _volumeOpen
-                    ? scheme.primary
-                    : scheme.onSurface.withValues(alpha: 0.55),
+          child: Listener(
+            onPointerSignal: _wheelVolume,
+            child: Tooltip(
+              message: '点击静音/恢复音量（滚轮调节）',
+              child: InkResponse(
+                onTap: () => p.toggleMute(),
+                radius: 16,
+                child: Padding(
+                  padding: const EdgeInsets.all(6),
+                  child: Icon(
+                    v == 0
+                        ? Icons.volume_off_rounded
+                        : v < 0.5
+                            ? Icons.volume_down_rounded
+                            : Icons.volume_up_rounded,
+                    size: 17,
+                    color: _volumeOpen
+                        ? scheme.primary
+                        : scheme.onSurface.withValues(alpha: 0.55),
+                  ),
+                ),
               ),
             ),
           ),
@@ -1014,14 +1057,17 @@ class _UtilitiesState extends State<_Utilities> {
         child: MouseRegion(
           onEnter: (_) => _volumeTimer?.cancel(),
           onExit: (_) => _scheduleVolumeClose(),
-          child: StreamBuilder<double>(
-            stream: p.player.volumeStream,
-            builder: (context, snap) {
-              final v = (snap.data ?? initial).clamp(0.0, 1.0);
-              return _VolumePopover(
-                value: v,
-                scheme: scheme,
-                onChanged: p.setVolume,
+          child: ListenableBuilder(
+            listenable: p,
+            builder: (context, _) {
+              final v = p.volume.clamp(0.0, 1.0);
+              return Listener(
+                onPointerSignal: _wheelVolume,
+                child: _VolumePopover(
+                  value: v,
+                  scheme: scheme,
+                  onChanged: p.setVolume,
+                ),
               );
             },
           ),
@@ -1182,7 +1228,7 @@ class _VolumePopover extends StatelessWidget {
         decoration: BoxDecoration(
           color: scheme.surfaceContainerHighest,
           borderRadius: BorderRadius.circular(22),
-          border: Border.all(color: Colors.white.withValues(alpha: 0.1)),
+          border: Border.all(color: scheme.onSurface.withValues(alpha: 0.12)),
           boxShadow: [
             BoxShadow(
               color: Colors.black.withValues(alpha: 0.45),

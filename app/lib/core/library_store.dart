@@ -16,6 +16,13 @@ class LibraryStore extends ChangeNotifier {
   List<UserPlaylist> playlists = [];
   List<Song> liked = [];
   List<Song> recent = [];
+
+  /// First few track covers per playlist id, for four-grid cover collages.
+  Map<String, List<String>> playlistCoverUrls = {};
+
+  /// Tracks cached from `/library` per playlist id, so voice commands and car
+  /// shortcuts can start a playlist without another network round trip.
+  Map<String, List<Song>> playlistTracksCache = {};
   bool loading = false;
   bool loaded = false;
   String? error;
@@ -24,6 +31,7 @@ class LibraryStore extends ChangeNotifier {
   String _lSig = '';
   String _rSig = '';
   bool _needLoudRefresh = false;
+  bool _refreshAgain = false;
   Future<void>? _refreshLoop;
 
   Timer? _autoTimer;
@@ -40,6 +48,7 @@ class LibraryStore extends ChangeNotifier {
 
   Future<void> refresh({bool silent = false}) {
     if (!silent) _needLoudRefresh = true;
+    _refreshAgain = true;
     final running = _refreshLoop;
     if (running != null) return running;
     final f = _runRefreshLoop();
@@ -53,8 +62,9 @@ class LibraryStore extends ChangeNotifier {
     do {
       final loud = _needLoudRefresh;
       _needLoudRefresh = false;
+      _refreshAgain = false;
       await _refreshOnce(loud: loud);
-    } while (_needLoudRefresh);
+    } while (_needLoudRefresh || _refreshAgain);
   }
 
   Future<void> _refreshOnce({required bool loud}) async {
@@ -70,6 +80,25 @@ class LibraryStore extends ChangeNotifier {
           .toList();
       final newLiked = _tracksOf(raw['liked']);
       final newRecent = _tracksOf(raw['recent']);
+      final covers = <String, List<String>>{};
+      final tracksById = <String, List<Song>>{};
+      for (final item in rawPlaylists.whereType<Map>()) {
+        final m = item.cast<String, dynamic>();
+        final id = (m['id'] ?? '').toString();
+        if (id.isEmpty) continue;
+        final songs = _tracksOf(m['tracks']);
+        tracksById[id] = songs;
+        final urls = <String>[];
+        for (final s in songs) {
+          if (s.cover.isNotEmpty && !urls.contains(s.cover)) {
+            urls.add(s.cover);
+          }
+          if (urls.length >= 4) break;
+        }
+        if (urls.isNotEmpty) covers[id] = urls;
+      }
+      playlistCoverUrls = covers;
+      playlistTracksCache = tracksById;
       final pSig = jsonEncode(rawPlaylists);
       final lSig = jsonEncode(raw['liked'] ?? const []);
       final rSig = jsonEncode(raw['recent'] ?? const []);
@@ -101,13 +130,15 @@ class LibraryStore extends ChangeNotifier {
 
   List<Song> _tracksOf(dynamic raw) {
     if (raw is! List) return [];
-    return raw
-        .map(
-          (e) => Song.fromJson(
-            (e as Map<String, dynamic>)['song'] as Map<String, dynamic>,
-          ),
-        )
-        .toList();
+    final out = <Song>[];
+    for (final e in raw) {
+      if (e is! Map) continue;
+      final inner = e['song'];
+      final map = inner is Map ? inner.cast<String, dynamic>() : e.cast<String, dynamic>();
+      if (map['name'] == null && map['id'] == null) continue;
+      out.add(Song.fromJson(map));
+    }
+    return out;
   }
 
   Future<UserPlaylist> create(String name) async {

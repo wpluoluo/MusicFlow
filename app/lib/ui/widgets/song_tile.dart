@@ -2,6 +2,8 @@ import 'artwork.dart';
 import 'package:flutter/material.dart';
 
 import '../../core/models.dart';
+import '../nav_actions.dart';
+import 'song_actions.dart';
 
 class SongTile extends StatefulWidget {
   const SongTile({
@@ -55,11 +57,38 @@ class _SongTileState extends State<SongTile> {
     final highlighted = widget.highlighted;
     final index = widget.index;
 
+    void defaultActions(Offset? pos) {
+      if (widget.onShowActions != null) {
+        if (pos != null) {
+          showSongActions(context, song,
+              fromPointer: true,
+              anchorRect: Rect.fromLTWH(pos.dx, pos.dy, 1, 1));
+          return;
+        }
+        final box = context.findRenderObject() as RenderBox?;
+        final rect = box != null && box.hasSize
+            ? box.localToGlobal(Offset.zero) & box.size
+            : Rect.zero;
+        widget.onShowActions!(
+            Rect.fromLTWH(rect.right - 48, rect.top + rect.height / 2, 24, 24));
+      } else {
+        showSongActions(context, song,
+            fromPointer: true,
+            anchorRect: Rect.fromLTWH(pos?.dx ?? 120, pos?.dy ?? 120, 1, 1));
+      }
+    }
+
     return Material(
       color: Colors.transparent,
-      child: InkWell(
+      child: GestureDetector(
+        behavior: HitTestBehavior.translucent,
+        onSecondaryTapDown: (d) => defaultActions(d.globalPosition),
+        child: InkWell(
         onTap: onTap,
-        onLongPress: onLongPress,
+        onLongPress: onLongPress ??
+            (widget.onShowActions != null || onTap != null
+                ? () => defaultActions(null)
+                : null),
         borderRadius: BorderRadius.circular(12),
         onTapDown: (_) => _setDown(true),
         onTapCancel: () => _setDown(false),
@@ -111,13 +140,24 @@ class _SongTileState extends State<SongTile> {
                     Row(
                       children: [
                         Flexible(
-                          child: Text(
-                            song.artist,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                              fontSize: 12.5,
-                              color: scheme.onSurface.withValues(alpha: 0.5),
+                          child: GestureDetector(
+                            behavior: HitTestBehavior.opaque,
+                            onTap: song.isLocal || song.artist.isEmpty
+                                ? null
+                                : () => openArtistByName(context, song.artist),
+                            child: MouseRegion(
+                              cursor: song.isLocal
+                                  ? MouseCursor.defer
+                                  : SystemMouseCursors.click,
+                              child: Text(
+                                song.artist,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontSize: 12.5,
+                                  color: scheme.onSurface.withValues(alpha: 0.65),
+                                ),
+                              ),
                             ),
                           ),
                         ),
@@ -154,6 +194,7 @@ class _SongTileState extends State<SongTile> {
             ],
           ),
           ),
+        ),
         ),
       ),
     );

@@ -132,6 +132,8 @@ func syncPublicMap(cfg syncConfigFile) map[string]any {
 		"lastStatus":    cfg.LastStatus,
 		"lastError":     cfg.LastError,
 		"syncing":       syncRunning.Load(),
+		"running":       syncRunning.Load(),
+		"stage":         currentSyncStage(),
 	}
 }
 
@@ -280,9 +282,7 @@ func LoginSync(username, password, rawURL, folder string) map[string]any {
 	}
 	folder = cleanSyncFolderName(folder)
 
-	if !davRunMu.TryLock() {
-		return syncErrorResult("正在同步中，请稍后再试")
-	}
+	davRunMu.Lock()
 	defer davRunMu.Unlock()
 	syncRunning.Store(true)
 	defer syncRunning.Store(false)
@@ -377,9 +377,7 @@ func SaveSyncConfig(body []byte) map[string]any {
 		if strings.TrimSpace(next.Password) == "" {
 			return syncErrorResult("账户和密码不能为空")
 		}
-		if !davRunMu.TryLock() {
-			return syncErrorResult("正在同步中，请稍后再试")
-		}
+		davRunMu.Lock()
 		syncRunning.Store(true)
 		resolvedFolder, _, err := resolveSyncTargetFolder(next.URL, next.Folder, next.Username, next.Password, true)
 		syncRunning.Store(false)
@@ -486,115 +484,6 @@ func applyMergedToLocal(remote SyncFile) (playlists []UserPlaylist, liked []Play
 	return mp, ml, mt, nil
 }
 
-// RunSyncNow performs one bidirectional sync with optimistic ETag writes.
-func RunSyncNow() map[string]any {
-	if !davRunMu.TryLock() {
-		return syncErrorResult("正在同步中，请稍候")
-	}
-	defer davRunMu.Unlock()
-	syncRunning.Store(true)
-	defer func() {
-		syncRunning.Store(false)
-		lastRunEndUnix.Store(time.Now().UnixMilli())
-	}()
-
-	cfg := loadSyncConfig()
-	if !syncLoggedIn(cfg) {
-		return syncErrorResult("尚未登录云同步")
-	}
-	resolvedFolder, folderURL, err := resolveSyncTargetFolder(cfg.URL, cfg.Folder, cfg.Username, cfg.Password, false)
-	if err != nil {
-		recordSyncResult(false, err.Error())
-		return syncErrorResult(err.Error())
-	}
-	if resolvedFolder != cfg.Folder {
-		cfg.Folder = resolvedFolder
-		_ = saveSyncConfig(cfg)
-	}
-	fileURL := joinURLFile(folderURL, syncFileName)
-
-	for attempt := 0; attempt < 3; attempt++ {
-		raw, etag, err := davGetFile(fileURL, cfg.Username, cfg.Password)
-		if err != nil {
-			recordSyncResult(false, err.Error())
-			return syncErrorResult(err.Error())
-		}
-		var remote SyncFile
-		remoteExists := len(raw) > 0
-		if remoteExists {
-			if err := json.Unmarshal(raw, &remote); err != nil {
-				msg := "远端同步文件格式异常，已停止同步以免覆盖数据"
-				recordSyncResult(false, msg)
-				return syncErrorResult(msg)
-			}
-			if remote.Version > syncFileVersion {
-				msg := "远端同步数据来自更新版本的应用，请先升级本机版本"
-				recordSyncResult(false, msg)
-				return syncErrorResult(msg)
-			}
-		}
-
-		mp, ml, mt, err := applyMergedToLocal(remote)
-		if err != nil {
-			recordSyncResult(false, err.Error())
-			return syncErrorResult(err.Error())
-		}
-
-		if remoteExists && syncContentEqual(remote, mp, ml, mt) {
-			recordSyncResult(true, "")
-			out := syncPublicMap(loadSyncConfig())
-			out["uploaded"] = false
-			out["playlists"] = len(mp)
-			out["liked"] = len(ml)
-			out["message"] = "已是最新，无需上传"
-			return out
-		}
-
-		payload := SyncFile{
-			Version:     syncFileVersion,
-			UpdatedAt:   time.Now().UnixMilli(),
-			DeviceID:    cfg.DeviceID,
-			Playlists:   mp,
-			Liked:       ml,
-			SyncRemoved: mt,
-		}
-		data, err := json.Marshal(payload)
-		if err != nil {
-			recordSyncResult(false, err.Error())
-			return syncErrorResult(err.Error())
-		}
-		_, err = davPutFile(fileURL, data, etag, cfg.Username, cfg.Password)
-		if err != nil {
-			var de *davError
-			if errors.As(err, &de) && de.code == "precondition" {
-				// Another device uploaded first: re-fetch and merge again.
-				continue
-			}
-			recordSyncResult(false, err.Error())
-			return syncErrorResult(err.Error())
-		}
-
-		// Read-after-write verification catches servers that ignored If-Match.
-		vraw, _, verr := davGetFile(fileURL, cfg.Username, cfg.Password)
-		if verr == nil && len(vraw) > 0 {
-			var vf SyncFile
-			if json.Unmarshal(vraw, &vf) == nil && syncContentEqual(vf, mp, ml, mt) {
-				recordSyncResult(true, "")
-				out := syncPublicMap(loadSyncConfig())
-				out["uploaded"] = true
-				out["playlists"] = len(mp)
-				out["liked"] = len(ml)
-				out["message"] = "同步完成"
-				return out
-			}
-		}
-	}
-
-	msg := "多台设备同时更新，合并重试未收敛，请稍后重试"
-	recordSyncResult(false, msg)
-	return syncErrorResult(msg)
-}
-
 func registerSyncRoutes(mux *http.ServeMux) {
 	requirePost := func(w http.ResponseWriter, r *http.Request) bool {
 		if r.Method != http.MethodPost {
@@ -607,7 +496,9 @@ func registerSyncRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/sync/config", func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method {
 		case http.MethodGet:
-			writeJSON(w, syncPublicMap(loadSyncConfig()))
+			out := syncPublicMap(loadSyncConfig())
+			out["history"] = loadSyncHistory(10)
+			writeJSON(w, out)
 		case http.MethodPost:
 			body, err := io.ReadAll(r.Body)
 			if err != nil {
@@ -646,7 +537,23 @@ func registerSyncRoutes(mux *http.ServeMux) {
 		if !requirePost(w, r) {
 			return
 		}
-		writeJSON(w, RunSyncNow())
+		writeJSON(w, runSyncNow(true))
+	})
+
+	mux.HandleFunc("/sync/status", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		writeJSON(w, syncStatusMap())
+	})
+
+	mux.HandleFunc("/sync/history", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		writeJSON(w, map[string]any{"ok": true, "history": loadSyncHistory(10)})
 	})
 
 	mux.HandleFunc("/sync/logout", func(w http.ResponseWriter, r *http.Request) {
@@ -670,7 +577,7 @@ func startSyncBackground() {
 					lastRun := lastRunEndUnix.Load()
 					// Do not run right after a manual or settings-triggered sync.
 					if lastRun == 0 || time.Since(time.UnixMilli(lastRun)) >= 2*time.Minute {
-						RunSyncNow()
+						runSyncNow(false)
 					}
 				}
 				timer.Reset(3 * time.Minute)

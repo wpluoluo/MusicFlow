@@ -1,5 +1,6 @@
 package com.musicflow.musicflow_app
 
+import android.Manifest
 import android.app.Activity
 import android.app.PendingIntent
 import android.content.BroadcastReceiver
@@ -15,6 +16,8 @@ import android.os.Environment
 import android.os.Process as AndroidProcess
 import android.provider.MediaStore
 import android.system.Os
+import androidx.core.app.ActivityCompat
+import androidx.core.content.ContextCompat
 import com.ryanheise.audioservice.AudioServiceActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
@@ -29,9 +32,19 @@ import java.io.File
 class MainActivity : AudioServiceActivity() {
     /// Result of a file picker still waiting for the user to choose a file.
     private var pendingPick: MethodChannel.Result? = null
+    private val pendingMicResults = ArrayList<MethodChannel.Result>()
+    private val pendingNotifResults = ArrayList<MethodChannel.Result>()
+    private val pendingBtResults = ArrayList<MethodChannel.Result>()
+    private var bluetoothChannel: MethodChannel? = null
+    private var voiceChannel: MethodChannel? = null
 
     companion object {
         private const val PICK_BACKUP_REQUEST = 0x4D46
+        private const val REQUEST_RECORD_AUDIO = 0x4D53
+        private const val REQUEST_POST_NOTIF = 0x4D54
+        private const val REQUEST_BT_CONNECT = 0x4D55
+        @Volatile
+        private var askedNotifThisSession = false
         private const val BACKUP_FOLDER = "MusicFlow"
         private const val UPDATE_APK_NAME = "MusicFlow-update.apk"
         private const val MAX_BACKUP_BYTES = 16 * 1024 * 1024
@@ -80,9 +93,305 @@ class MainActivity : AudioServiceActivity() {
                         val path = call.argument<String>("path") ?: ""
                         result.success(installApk(path))
                     }
+                    "requestRecordAudio" -> requestRecordAudioPermission(result)
+                    "getConnectedBluetoothDevices" -> {
+                        val monitor = BluetoothCarMonitor.get(applicationContext)
+                        result.success(monitor.connectedDevicesList())
+                    }
+                    "requestBluetoothPermissions" -> requestBluetoothPermission(result)
+                    "requestNotificationPermission" -> requestNotificationPermission(result)
                     else -> result.notImplemented()
                 }
             }
+
+        val monitor = BluetoothCarMonitor.get(applicationContext)
+        val btChannel = MethodChannel(
+            flutterEngine.dartExecutor.binaryMessenger, "musicflow/bluetooth")
+        bluetoothChannel = btChannel
+        monitor.liveChannel = btChannel
+        btChannel.setMethodCallHandler { call, result ->
+            when (call.method) {
+                "startBluetoothMonitor" -> {
+                    monitor.start()
+                    maybeAskNotificationPermissionOnce()
+                    result.success(true)
+                }
+                "getConnectedBluetoothDevices" ->
+                    result.success(monitor.connectedDevicesList())
+                "scheduleBackgroundCarOpen" -> {
+                    monitor.scheduleBackgroundCarOpen(
+                        call.argument<String>("deviceName") ?: "我的车机")
+                    result.success(true)
+                }
+                "cancelBackgroundCarOpen" -> {
+                    monitor.cancelBackgroundCarOpen()
+                    result.success(true)
+                }
+                "consumeCarLaunchRequest" -> {
+                    val had = monitor.carLaunchPending
+                    monitor.carLaunchPending = false
+                    result.success(had)
+                }
+                "requestNotificationPermission" ->
+                    requestNotificationPermission(result)
+                "requestBluetoothPermissions" -> requestBluetoothPermission(result)
+                "hasBluetoothPermissions" -> {
+                    val granted = Build.VERSION.SDK_INT < Build.VERSION_CODES.S ||
+                        ContextCompat.checkSelfPermission(this,
+                            Manifest.permission.BLUETOOTH_CONNECT) ==
+                            PackageManager.PERMISSION_GRANTED
+                    result.success(granted)
+                }
+                else -> result.notImplemented()
+            }
+        }
+        monitor.start()
+        if (intent?.getBooleanExtra("open_car_mode", false) == true) {
+            monitor.carLaunchPending = true
+            intent.putExtra("open_car_mode", false)
+        }
+
+        val vc = MethodChannel(
+            flutterEngine.dartExecutor.binaryMessenger, "musicflow/voice")
+        voiceChannel = vc
+        VoiceEngineNative.attach(applicationContext, vc)
+        vc.setMethodCallHandler { call, result ->
+            when (call.method) {
+                "syncVoiceSettings" -> {
+                    VoiceEngineNative.updateSettings(
+                        carScreen = call.argument<Boolean>("carScreen") ?: false,
+                        background = call.argument<Boolean>("background") ?: false,
+                        wake = call.argument<String>("wakeWord") ?: "小乐小乐",
+                        tts = call.argument<Boolean>("ttsEnabled") ?: true,
+                        continuous = call.argument<Boolean>("continuousChat") ?: true,
+                        steering = call.argument<Boolean>("steeringKey") ?: false)
+                    if (VoiceEngineNative.backgroundWake || VoiceEngineNative.carScreenWake) {
+                        VoiceWakeService.start(applicationContext)
+                    } else {
+                        VoiceWakeService.stop(applicationContext)
+                    }
+                    result.success(true)
+                }
+                "startVoiceWakeService" -> {
+                    result.success(VoiceWakeService.start(applicationContext))
+                }
+                "stopVoiceWakeService" -> {
+                    VoiceWakeService.stop(applicationContext)
+                    result.success(true)
+                }
+                "startStandby" -> result.success(VoiceEngineNative.startStandby())
+                "startCommandListening" -> {
+                    VoiceEngineNative.startCommandListening()
+                    result.success(true)
+                }
+                "stopListening" -> {
+                    VoiceEngineNative.stopListening()
+                    result.success(true)
+                }
+                "beep" -> {
+                    VoiceEngineNative.beep()
+                    result.success(true)
+                }
+                "beepThenListen" -> {
+                    VoiceEngineNative.beepThenListen()
+                    result.success(true)
+                }
+                "speak" -> {
+                    VoiceEngineNative.speak(
+                        call.argument<String>("text") ?: "",
+                        call.argument<String>("resumeMode") ?: "off")
+                    result.success(true)
+                }
+                "stopSpeaking" -> {
+                    VoiceEngineNative.stopSpeaking()
+                    result.success(true)
+                }
+                "setMicEnabled" -> {
+                    VoiceEngineNative.setMicEnabled(
+                        call.argument<Boolean>("enabled") ?: true)
+                    result.success(true)
+                }
+                "isSpeechAvailable" -> result.success(
+                    VoiceEngineNative.isSpeechAvailable(applicationContext))
+                "hasRecordAudioPermission" -> result.success(
+                    VoiceEngineNative.hasMicPermission())
+                "requestRecordAudio" -> requestRecordAudioPermission(result)
+                "openSpeechSettings" -> {
+                    openVoiceInputSettings()
+                    result.success(true)
+                }
+                else -> result.notImplemented()
+            }
+        }
+    }
+
+    private fun openVoiceInputSettings() {
+        val intents = listOf(
+            Intent("android.settings.VOICE_INPUT_SETTINGS"),
+            Intent(android.provider.Settings.ACTION_SETTINGS))
+        for (i in intents) {
+            try {
+                i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                startActivity(i)
+                return
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    override fun dispatchKeyEvent(event: android.view.KeyEvent): Boolean {
+        if (event.keyCode == android.view.KeyEvent.KEYCODE_VOICE_ASSIST &&
+            VoiceEngineNative.steeringKeyEnabled) {
+            if (event.action == android.view.KeyEvent.ACTION_DOWN &&
+                event.repeatCount == 0) {
+                VoiceEngineNative.emitSimpleEvent("steeringKey")
+            }
+            return true
+        }
+        return super.dispatchKeyEvent(event)
+    }
+
+    private fun maybeAskNotificationPermissionOnce() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
+        if (askedNotifThisSession) return
+        if (ContextCompat.checkSelfPermission(this,
+                Manifest.permission.POST_NOTIFICATIONS) ==
+            PackageManager.PERMISSION_GRANTED) return
+        askedNotifThisSession = true
+        try {
+            ActivityCompat.requestPermissions(
+                this,
+                arrayOf(Manifest.permission.POST_NOTIFICATIONS),
+                REQUEST_POST_NOTIF)
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun requestRecordAudioPermission(result: MethodChannel.Result) {
+        if (ContextCompat.checkSelfPermission(this,
+                Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED) {
+            result.success(true)
+            return
+        }
+        pendingMicResults.add(result)
+        if (pendingMicResults.size > 1) return
+        try {
+            ActivityCompat.requestPermissions(
+                this,
+                arrayOf(Manifest.permission.RECORD_AUDIO),
+                REQUEST_RECORD_AUDIO)
+        } catch (_: Exception) {
+            val copy = pendingMicResults.toList()
+            pendingMicResults.clear()
+            for (r in copy) r.success(false)
+        }
+    }
+
+    private fun requestNotificationPermission(result: MethodChannel.Result) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+            ContextCompat.checkSelfPermission(this,
+                Manifest.permission.POST_NOTIFICATIONS) ==
+            PackageManager.PERMISSION_GRANTED) {
+            result.success(true)
+            return
+        }
+        pendingNotifResults.add(result)
+        if (pendingNotifResults.size > 1) return
+        try {
+            ActivityCompat.requestPermissions(
+                this,
+                arrayOf(Manifest.permission.POST_NOTIFICATIONS),
+                REQUEST_POST_NOTIF)
+        } catch (_: Exception) {
+            val copy = pendingNotifResults.toList()
+            pendingNotifResults.clear()
+            for (r in copy) r.success(false)
+        }
+    }
+
+    private fun requestBluetoothPermission(result: MethodChannel.Result) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S ||
+            ContextCompat.checkSelfPermission(this,
+                Manifest.permission.BLUETOOTH_CONNECT) ==
+            PackageManager.PERMISSION_GRANTED) {
+            result.success(true)
+            return
+        }
+        pendingBtResults.add(result)
+        if (pendingBtResults.size > 1) return
+        try {
+            ActivityCompat.requestPermissions(
+                this,
+                arrayOf(Manifest.permission.BLUETOOTH_CONNECT,
+                    Manifest.permission.BLUETOOTH_SCAN),
+                REQUEST_BT_CONNECT)
+        } catch (_: Exception) {
+            val copy = pendingBtResults.toList()
+            pendingBtResults.clear()
+            for (r in copy) r.success(false)
+        }
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        val granted = grantResults.any {
+            it == PackageManager.PERMISSION_GRANTED
+        }
+        val pending: MutableList<MethodChannel.Result>? = when (requestCode) {
+            REQUEST_RECORD_AUDIO -> pendingMicResults
+            REQUEST_POST_NOTIF -> {
+                if (pendingNotifResults.isEmpty()) null else pendingNotifResults
+            }
+            REQUEST_BT_CONNECT -> pendingBtResults
+            else -> null
+        }
+        if (pending != null && pending.isNotEmpty()) {
+            val copy = pending.toList()
+            pending.clear()
+            for (r in copy) {
+                try {
+                    r.success(granted)
+                } catch (_: Exception) {
+                }
+            }
+        } else if (requestCode == REQUEST_POST_NOTIF) {
+            // Silent request from startBluetoothMonitor has no pending results.
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (intent.getBooleanExtra("open_car_mode", false)) {
+            BluetoothCarMonitor.get(applicationContext).notifyLiveCarLaunch()
+            intent.putExtra("open_car_mode", false)
+        }
+    }
+
+    override fun onDestroy() {
+        val monitor = BluetoothCarMonitor.get(applicationContext)
+        if (monitor.liveChannel === bluetoothChannel) {
+            monitor.liveChannel = null
+        }
+        bluetoothChannel = null
+        voiceChannel?.let { VoiceEngineNative.detachChannel(it) }
+        voiceChannel = null
+        for (list in listOf(pendingMicResults, pendingNotifResults, pendingBtResults)) {
+            val copy = list.toList()
+            list.clear()
+            for (r in copy) {
+                try {
+                    r.success(false)
+                } catch (_: Exception) {
+                }
+            }
+        }
+        super.onDestroy()
     }
 
     private fun appVersion(): Map<String, Any> {
